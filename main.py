@@ -223,18 +223,17 @@ def add_transaction(id_code, amount, t_type, note="", branch="labzak"):
     )
 
 
-def calculate_worked_days(start_date_str, pauses, period_start, period_end):
+def calculate_continuous_earnings(start_date_str, pauses, base_salary, today_date):
     if start_date_str:
         try:
-            w_start = datetime.strptime(start_date_str, "%Y-%m-%d").date()
+            start_date = datetime.strptime(start_date_str, "%Y-%m-%d").date()
         except Exception:
-            w_start = period_start
+            start_date = datetime(today_date.year, today_date.month, 1).date()
     else:
-        w_start = period_start
+        start_date = datetime(today_date.year, today_date.month, 1).date()
 
-    effective_start = max(period_start, w_start)
-    if effective_start > period_end:
-        return 0, 0
+    if start_date > today_date:
+        return 0, 0, 0
 
     pause_ranges = []
     for p in pauses or []:
@@ -244,7 +243,7 @@ def calculate_worked_days(start_date_str, pauses, period_start, period_end):
                 r_date = (
                     datetime.strptime(p["resumed_at"], "%Y-%m-%d").date()
                     if p.get("resumed_at")
-                    else period_end + timedelta(days=1)
+                    else today_date + timedelta(days=1)
                 )
                 pause_ranges.append((p_date, r_date))
             except Exception:
@@ -252,16 +251,20 @@ def calculate_worked_days(start_date_str, pauses, period_start, period_end):
 
     worked_days = 0
     paused_days = 0
-    cur = effective_start
-    while cur <= period_end:
+    earned_exact = 0.0
+
+    cur = start_date
+    while cur <= today_date:
         is_day_paused = any(p_d <= cur < r_d for p_d, r_d in pause_ranges)
         if is_day_paused:
             paused_days += 1
         else:
             worked_days += 1
+            days_in_that_month = calendar.monthrange(cur.year, cur.month)[1]
+            earned_exact += base_salary / days_in_that_month
         cur += timedelta(days=1)
 
-    return worked_days, paused_days
+    return worked_days, paused_days, round(earned_exact)
 
 
 def get_worker_summary(id_code):
@@ -299,18 +302,12 @@ def get_worker_summary(id_code):
     transactions.sort(key=lambda x: x[3], reverse=True)
 
     now = now_uz()
-    days_in_cur_month = calendar.monthrange(now.year, now.month)[1]
-    cur_month_start = datetime(now.year, now.month, 1).date()
     today_date = now.date()
 
-    # Shu kungacha ishlagan kunlari va yig'gan puli
-    worked_days_cur, paused_days_cur = calculate_worked_days(
-        start_date_str, pauses, cur_month_start, today_date
+    worked_days_cur, paused_days_cur, earned_salary_cur = calculate_continuous_earnings(
+        start_date_str, pauses, base_salary, today_date
     )
-    percent_cur = round((worked_days_cur / days_in_cur_month) * 100, 1)
-    earned_salary_cur = round(
-        (base_salary / days_in_cur_month) * worked_days_cur
-    )
+    percent_cur = round((earned_salary_cur / base_salary) * 100, 1) if base_salary > 0 else 0
 
     total_taken = sum(t[0] for t in transactions if t[1] == "avans")
     total_bonus = sum(t[0] for t in transactions if t[1] == "bonus")
@@ -322,13 +319,12 @@ def get_worker_summary(id_code):
         "branch": branch,
         "base_salary": base_salary,
         "carryover_balance": carryover_balance,
-        "start_date": start_date_str or cur_month_start.strftime("%Y-%m-%d"),
+        "start_date": start_date_str or today_date.strftime("%Y-%m-%d"),
         "is_paused": is_paused,
         "is_paid_current": is_paid_current,
         "tg_user_id": tg_user_id,
         "worked_days_cur": worked_days_cur,
         "paused_days_cur": paused_days_cur,
-        "days_in_cur_month": days_in_cur_month,
         "percent_cur": percent_cur,
         "earned_salary_cur": earned_salary_cur,
         "total_taken": total_taken,
@@ -349,7 +345,7 @@ def archive_worker_salary(id_code, paid_now):
     today_str = now.strftime("%Y-%m-%d")
     now_str = now.strftime("%Y-%m-%d %H:%M")
 
-    note_text = f"Oylik ({summary['worked_days_cur']} kun ishladi — {today_str} gacha)"
+    note_text = f"Oylik ({summary['worked_days_cur']} kun ishladi — {summary['start_date']} dan {today_str} gacha)"
     if next_carryover > 0:
         note_text += f" | Jamg'armaga o'tdi: +{next_carryover:,}"
     elif next_carryover < 0:
@@ -583,7 +579,7 @@ async def check_worker_stats(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"📅 **Ish boshlagan sana:** `{data['start_date']}`\n"
         f"💰 **1 oylik stavka (100%):** {data['base_salary']:,} so'm\n"
         f"{carry_line}"
-        f"📈 **Shu oyda ishlagan kunlari ({data['worked_days_cur']} kun, pauza: {data['paused_days_cur']} kun — {data['percent_cur']}%):** {data['earned_salary_cur']:,} so'm\n"
+        f"📈 **Ishlagan kunlari ({data['worked_days_cur']} kun, pauza: {data['paused_days_cur']} kun — {data['percent_cur']}%):** {data['earned_salary_cur']:,} so'm\n"
         f"🎁 **Bonuslar:** {data['total_bonus']:,} so'm\n"
         f"💸 **Olingan pullar (avans):** {data['total_taken']:,} so'm\n"
         f"━━━━━━━━━━━━━━\n"
@@ -984,7 +980,7 @@ async def finish_transaction(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return ConversationHandler.END
 
 
-# --- OYLIK TARQATISH (SHU KUNGACHA ISHLAGAN PULI + HAR OYNING 1-SANASI) ---
+# --- OYLIK TARQATISH ---
 async def distribute_salary_menu(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
@@ -1050,7 +1046,7 @@ async def distribute_salary_menu(
         )
         msg += (
             f"{idx}. 👤 **{name}** (`{code}`) — _Har oyning 1-sanasida oylik berish_\n"
-            f"   Shu kungacha ishladi: {s['worked_days_cur']} kun (Pauza: {s['paused_days_cur']} kun)\n"
+            f"   Ishladi: {s['worked_days_cur']} kun ({s['start_date']} dan) • Pauza: {s['paused_days_cur']} kun\n"
             f"   Yig'ildi: {s['earned_salary_cur']:,} | Bonus: {s['total_bonus']:,} | Olgan: {s['total_taken']:,}{carry_str}\n"
             f"   👉 {holat}\n\n"
         )
@@ -1282,7 +1278,7 @@ async def finish_partial_payout(update: Update, context: ContextTypes.DEFAULT_TY
     return ConversationHandler.END
 
 
-# --- ARXIV VA EXCEL (.XLSX) EXPORT ---
+# --- ARXIV VA 1 OYLIK EXCEL (.XLSX) EXPORT ---
 async def show_archive_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in ALL_ADMIN_IDS:
@@ -1315,17 +1311,9 @@ async def show_archive_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
         for p, info in sorted(grouped.items(), reverse=True)
     ]
-    buttons.append(
-        [
-            InlineKeyboardButton(
-                f"📥 {BRANCH_LABELS[branch]} arxivini Excel (.xlsx) yuklash",
-                callback_data="arch_export_excel",
-            )
-        ]
-    )
 
     await update.message.reply_text(
-        f"📂 **OYLIKLAR ARXIVI ({BRANCH_LABELS[branch]})**\nBatafsil ko'rish uchun oyni tanlang yoki Excel yuklab oling:",
+        f"📂 **OYLIKLAR ARXIVI ({BRANCH_LABELS[branch]})**\nBatafsil ko'rish va 1 oylik Excel (.xlsx) yuklash uchun oyni tanlang:",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
@@ -1342,10 +1330,17 @@ async def handle_archive_view(update: Update, context: ContextTypes.DEFAULT_TYPE
     branch = get_user_branch(user_id, context)
     all_arch = get_archive_by_branch(branch)
 
-    if query.data == "arch_export_excel":
+    if query.data.startswith("arch_excel_"):
+        period = query.data.replace("arch_excel_", "")
+        rows = [
+            item
+            for item in all_arch
+            if (item.get("period_month") or item.get("paid_date", "")[:7]) == period
+        ]
+
         wb = openpyxl.Workbook()
         ws = wb.active
-        ws.title = f"{BRANCH_LABELS[branch]} Arxiv"
+        ws.title = f"{period} Oylik"
 
         headers = [
             "Filial",
@@ -1370,22 +1365,55 @@ async def handle_archive_view(update: Update, context: ContextTypes.DEFAULT_TYPE
             cell.font = header_font
             cell.alignment = Alignment(horizontal="center", vertical="center")
 
-        for item in all_arch:
+        sum_bonus = 0
+        sum_taken = 0
+        sum_paid = 0
+
+        for item in rows:
+            b_val = int(item.get("total_bonus", 0))
+            t_val = int(item.get("total_taken", 0))
+            p_val = int(item.get("paid_amount", 0))
+            sum_bonus += b_val
+            sum_taken += t_val
+            sum_paid += p_val
+
             ws.append(
                 [
                     BRANCH_LABELS[item.get("branch") or "labzak"],
-                    item.get("period_month", ""),
+                    period,
                     item.get("worker_name", ""),
                     int(item.get("base_salary", 0)),
                     int(item.get("prev_carryover", 0)),
-                    int(item.get("total_bonus", 0)),
-                    int(item.get("total_taken", 0)),
-                    int(item.get("paid_amount", 0)),
+                    b_val,
+                    t_val,
+                    p_val,
                     int(item.get("next_carryover", 0)),
                     item.get("note", ""),
                     item.get("paid_date", ""),
                 ]
             )
+
+        ws.append(
+            [
+                BRANCH_LABELS[branch],
+                period,
+                "JAMI (1 OYLIK)",
+                "",
+                "",
+                sum_bonus,
+                sum_taken,
+                sum_paid,
+                "",
+                f"{len(rows)} nafar xodim",
+                "",
+            ]
+        )
+        total_row_idx = ws.max_row
+        total_fill = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
+        total_font = Font(bold=True, color="1E3A8A")
+        for cell in ws[total_row_idx]:
+            cell.fill = total_fill
+            cell.font = total_font
 
         for col in ws.columns:
             max_len = 0
@@ -1399,12 +1427,13 @@ async def handle_archive_view(update: Update, context: ContextTypes.DEFAULT_TYPE
         bio = io.BytesIO()
         wb.save(bio)
         bio.seek(0)
-        file_name = f"Oylik_{BRANCH_LABELS[branch]}_{now_uz().strftime('%Y_%m_%d')}.xlsx"
+        file_name = f"Oylik_{BRANCH_LABELS[branch]}_{period}.xlsx"
 
         await query.message.reply_document(
             document=bio,
             filename=file_name,
-            caption=f"📊 {BRANCH_LABELS[branch]} filiali oylik hisobotlar jadvali (Excel .xlsx).",
+            caption=f"📊 **{BRANCH_LABELS[branch]}** filiali — **{period}** oyi uchun 1 oylik Excel (.xlsx) hisoboti.",
+            parse_mode="Markdown",
         )
         return
 
@@ -1426,16 +1455,8 @@ async def handle_archive_view(update: Update, context: ContextTypes.DEFAULT_TYPE
             ]
             for p, info in sorted(grouped.items(), reverse=True)
         ]
-        buttons.append(
-            [
-                InlineKeyboardButton(
-                    f"📥 {BRANCH_LABELS[branch]} arxivini Excel (.xlsx) yuklash",
-                    callback_data="arch_export_excel",
-                )
-            ]
-        )
         await query.edit_message_text(
-            f"📂 **OYLIKLAR ARXIVI ({BRANCH_LABELS[branch]})**\nBatafsil ko'rish uchun kerakli oyni tanlang:",
+            f"📂 **OYLIKLAR ARXIVI ({BRANCH_LABELS[branch]})**\nBatafsil ko'rish va 1 oylik Excel (.xlsx) yuklash uchun oyni tanlang:",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(buttons),
         )
@@ -1471,7 +1492,15 @@ async def handle_archive_view(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
 
     kb = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("🔙 Orqaga", callback_data="arch_back")]]
+        [
+            [
+                InlineKeyboardButton(
+                    f"📥 {period} oyini Excel (.xlsx) yuklash",
+                    callback_data=f"arch_excel_{period}",
+                )
+            ],
+            [InlineKeyboardButton("🔙 Orqaga", callback_data="arch_back")],
+        ]
     )
     await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=kb)
 
@@ -1589,7 +1618,7 @@ def build_application():
     app.add_handler(
         CallbackQueryHandler(
             handle_archive_view,
-            pattern="^(arch_view_|arch_back|arch_export_excel)$",
+            pattern="^(arch_view_|arch_back|arch_excel_)",
         )
     )
     app.add_handler(
