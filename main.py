@@ -111,6 +111,15 @@ def fb_delete(path):
         return False
 
 
+def sync_labzak_two_days():
+    """Faqat Labzak ishchilarini 2026-12-06 dan (bugun 2026-12-07 da 2 kun) qilib belgilaydi. Qoraqamishga tegilmaydi."""
+    workers = fb_get("workers") or {}
+    for code, w in workers.items():
+        if isinstance(w, dict) and (w.get("branch") or "labzak") == "labzak":
+            if w.get("start_date") != "2026-12-06":
+                fb_patch(f"workers/{code}", {"start_date": "2026-12-06"})
+
+
 def generate_unique_id():
     workers = fb_get("workers") or {}
     while True:
@@ -337,7 +346,6 @@ def get_worker_summary(id_code):
 
 
 def get_worker_full_database(id_code):
-    """Xodimning butun ma'lumotlar bazasi: o'tgan oylar arxivi + barcha avans/bonuslar + oylikdan beri joriy hisob"""
     summary = get_worker_summary(id_code)
     if not summary:
         return None
@@ -391,7 +399,7 @@ def archive_worker_salary(id_code, paid_now):
     now = now_uz()
     period = f"{now.year}-{now.month:02d}"
     today_str = now.strftime("%Y-%m-%d")
-    next_start_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    next_start_str = today_str
     now_str = now.strftime("%Y-%m-%d %H:%M")
 
     note_text = f"Oylik ({summary['worked_days_cur']} kun ishladi — {summary['start_date']} dan {today_str} gacha)"
@@ -591,7 +599,7 @@ async def switch_branch_handler(update: Update, context: ContextTypes.DEFAULT_TY
     return ConversationHandler.END
 
 
-# --- MA'LUMOTLAR BAZASI (HAR BIR ISHCHINING TO'LIQ TARIXI) ---
+# --- MA'LUMOTLAR BAZASI ---
 async def show_database_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in ALL_ADMIN_IDS:
@@ -644,7 +652,6 @@ def format_worker_db_message(db_data):
         f"━━━━━━━━━━━━━━━━━━━━\n\n"
     )
 
-    # 1. OXIRGI OYLIK TARQATILGAN KUNDAN BERI (JORIY DAVR)
     if last_paid_date:
         msg += (
             f"📌 **1. OYLIK TARQATILGAN KUNDAN BERI ({last_paid_date[:10]} dan {today_str} gacha):**\n"
@@ -682,7 +689,6 @@ def format_worker_db_message(db_data):
             msg += f"  • `{tx['date']}` — {t_lbl}: **{tx['amount']:,} so'm**{note_s}\n"
         msg += "\n"
 
-    # 2. O'TGAN OYLAR BO'YICHA TO'LIQ ARXIV TARIXI
     msg += "━━━━━━━━━━━━━━━━━━━━\n"
     msg += "📅 **2. O'TGAN OYLAR BO'YICHA TARIX:**\n"
     if not archives:
@@ -751,7 +757,6 @@ async def handle_database_callback(update: Update, context: ContextTypes.DEFAULT
         s = db_data["summary"]
         wb = openpyxl.Workbook()
 
-        # 1-varaq: Oyliklar tarixi + Joriy davr
         ws1 = wb.active
         ws1.title = "Oyliklar Tarixi"
         headers1 = [
@@ -774,7 +779,6 @@ async def handle_database_callback(update: Update, context: ContextTypes.DEFAULT
             c.fill = h_fill
             c.font = h_font
 
-        # Joriy davrni birinchi qatorga qo'shamiz
         ws1.append(
             [
                 s["name"],
@@ -808,7 +812,6 @@ async def handle_database_callback(update: Update, context: ContextTypes.DEFAULT
                 ]
             )
 
-        # 2-varaq: Barcha avans va bonuslar sanasi bilan
         ws2 = wb.create_sheet(title="Avans va Bonuslar")
         ws2.append(["Sana va Vaqt", "Turi", "Summa (so'm)", "Holati", "Izoh"])
         for c in ws2[1]:
@@ -1987,6 +1990,8 @@ async def health_check(request):
 
 
 async def run_bot_and_server():
+    sync_labzak_two_days()
+
     web_app = web.Application()
     web_app.router.add_get("/", health_check)
     web_app.router.add_get("/health", health_check)
