@@ -279,6 +279,7 @@ def get_worker_summary(id_code):
     start_date_str = w.get("start_date")
     is_paused = bool(w.get("is_paused", False))
     is_paid_current = bool(w.get("is_paid_current", False))
+    last_paid_amount = int(w.get("last_paid_amount", 0))
     tg_user_id = w.get("tg_user_id")
     pauses = w.get("pauses") or []
 
@@ -322,6 +323,7 @@ def get_worker_summary(id_code):
         "start_date": start_date_str or today_date.strftime("%Y-%m-%d"),
         "is_paused": is_paused,
         "is_paid_current": is_paid_current,
+        "last_paid_amount": last_paid_amount,
         "tg_user_id": tg_user_id,
         "worked_days_cur": worked_days_cur,
         "paused_days_cur": paused_days_cur,
@@ -331,6 +333,52 @@ def get_worker_summary(id_code):
         "total_bonus": total_bonus,
         "current_balance": current_balance,
         "transactions": transactions,
+    }
+
+
+def get_worker_full_database(id_code):
+    """Xodimning butun ma'lumotlar bazasi: o'tgan oylar arxivi + barcha avans/bonuslar + oylikdan beri joriy hisob"""
+    summary = get_worker_summary(id_code)
+    if not summary:
+        return None
+
+    all_arch = fb_get("salary_archive") or {}
+    worker_archives = []
+    for _, item in all_arch.items():
+        if isinstance(item, dict) and item.get("worker_id_code") == id_code:
+            worker_archives.append(item)
+    worker_archives.sort(key=lambda x: x.get("paid_date", ""), reverse=True)
+
+    all_reports = fb_get("reports") or {}
+    open_txs = []
+    archived_txs = []
+    for key, r in all_reports.items():
+        if isinstance(r, dict) and r.get("worker_id_code") == id_code:
+            tx_obj = {
+                "amount": int(r.get("amount", 0)),
+                "type": r.get("type", "avans"),
+                "note": r.get("note", ""),
+                "date": r.get("date", ""),
+                "is_archived": bool(r.get("is_archived", False)),
+            }
+            if tx_obj["is_archived"]:
+                archived_txs.append(tx_obj)
+            else:
+                open_txs.append(tx_obj)
+
+    open_txs.sort(key=lambda x: x["date"], reverse=True)
+    archived_txs.sort(key=lambda x: x["date"], reverse=True)
+
+    last_paid_date = worker_archives[0].get("paid_date", "") if worker_archives else None
+    last_paid_sum = int(worker_archives[0].get("paid_amount", 0)) if worker_archives else 0
+
+    return {
+        "summary": summary,
+        "archives": worker_archives,
+        "open_txs": open_txs,
+        "archived_txs": archived_txs,
+        "last_paid_date": last_paid_date,
+        "last_paid_sum": last_paid_sum,
     }
 
 
@@ -360,6 +408,11 @@ def archive_worker_salary(id_code, paid_now):
             "branch": summary["branch"],
             "base_salary": summary["base_salary"],
             "prev_carryover": summary["carryover_balance"],
+            "worked_days": summary["worked_days_cur"],
+            "paused_days": summary["paused_days_cur"],
+            "earned_salary": summary["earned_salary_cur"],
+            "period_start": summary["start_date"],
+            "period_end": today_str,
             "total_bonus": summary["total_bonus"],
             "total_taken": summary["total_taken"],
             "paid_amount": paid_now,
@@ -442,7 +495,7 @@ async def notify_worker(context: ContextTypes.DEFAULT_TYPE, tg_id, text):
 ADMIN_MENU_REGEX = (
     "^(➕ Ishchi qo'shish|🗑 Ishchini o'chirish|💸 Pul berish \\(Avans/Bonus\\)|"
     "✏️ Stavkani tahrirlash|⏸ Pauza / Ishga qaytarish|📋 Ishchilar ro'yxati|"
-    "💰 Oylik tarqatish|📂 Arxiv|🏢 Filial: Labzak|🏢 Filial: Qoraqamish)"
+    "💰 Oylik tarqatish|📂 Arxiv|🗄 Ma'lumotlar bazasi|🏢 Filial: Labzak|🏢 Filial: Qoraqamish)"
 )
 
 
@@ -459,7 +512,8 @@ def get_admin_menu(branch):
         ["➕ Ishchi qo'shish", "🗑 Ishchini o'chirish"],
         ["💸 Pul berish (Avans/Bonus)", "✏️ Stavkani tahrirlash"],
         ["⏸ Pauza / Ishga qaytarish", "📋 Ishchilar ro'yxati"],
-        ["💰 Oylik tarqatish", "📂 Arxiv"],
+        ["💰 Oylik tarqatish", "🗄 Ma'lumotlar bazasi"],
+        ["📂 Arxiv"],
     ]
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True)
 
@@ -535,6 +589,285 @@ async def switch_branch_handler(update: Update, context: ContextTypes.DEFAULT_TY
         reply_markup=get_admin_menu(new_branch),
     )
     return ConversationHandler.END
+
+
+# --- MA'LUMOTLAR BAZASI (HAR BIR ISHCHINING TO'LIQ TARIXI) ---
+async def show_database_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in ALL_ADMIN_IDS:
+        return ConversationHandler.END
+
+    branch = get_user_branch(user_id, context)
+    workers = get_workers_by_branch(branch)
+    if not workers:
+        await update.message.reply_text(
+            f"🗄 **{BRANCH_LABELS[branch]}** ma'lumotlar bazasida hozircha ishchilar yo'q.",
+            parse_mode="Markdown",
+            reply_markup=get_admin_menu(branch),
+        )
+        return ConversationHandler.END
+
+    buttons = [
+        [
+            InlineKeyboardButton(
+                f"👤 {name} (ID: {code})",
+                callback_data=f"db_worker_{code}",
+            )
+        ]
+        for name, code, _, _, _, _, _, _ in workers
+    ]
+
+    await update.message.reply_text(
+        f"🗄 **MA'LUMOTLAR BAZASI ({BRANCH_LABELS[branch]})**\n"
+        f"Qaysi ishchi qaysi oyda qancha ishlagani, qaysi sanada necha pul olgani va oxirgi oylikdan beri hisobini ko'rish uchun xodimni tanlang:",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+    return ConversationHandler.END
+
+
+def format_worker_db_message(db_data):
+    s = db_data["summary"]
+    archives = db_data["archives"]
+    open_txs = db_data["open_txs"]
+    archived_txs = db_data["archived_txs"]
+    last_paid_date = db_data["last_paid_date"]
+    last_paid_sum = db_data["last_paid_sum"]
+
+    today_str = now_uz().strftime("%Y-%m-%d")
+    holat = "⏸ PAUZADA" if s["is_paused"] else "🟢 ISHLAMOQDA"
+
+    msg = (
+        f"🗄 **MA'LUMOTLAR BAZASI — {s['name']}**\n"
+        f"🏢 Filial: **{BRANCH_LABELS[s['branch']]}** | 🔑 ID: `{s['tg_user_id'] or 'Ulanmagan'}`\n"
+        f"📌 Holati: {holat} | 💰 Stavka: **{s['base_salary']:,} so'm**\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n\n"
+    )
+
+    # 1. OXIRGI OYLIK TARQATILGAN KUNDAN BERI (JORIY DAVR)
+    if last_paid_date:
+        msg += (
+            f"📌 **1. OYLIK TARQATILGAN KUNDAN BERI ({last_paid_date[:10]} dan {today_str} gacha):**\n"
+            f"• Oxirgi oylik olgan sana: `{last_paid_date}` (**{last_paid_sum:,} so'm**)\n"
+        )
+    else:
+        msg += (
+            f"📌 **1. ISH BOSHLAGAN KUNDAN BERI (`{s['start_date']}` dan `{today_str}` gacha):**\n"
+            f"• Hali oylik yopilmagan (birinchi davr)\n"
+        )
+
+    msg += (
+        f"• Hisob boshlangan sana: `{s['start_date']}`\n"
+        f"• Ishlagan kunlari: **{s['worked_days_cur']} kun** (Pauza: {s['paused_days_cur']} kun)\n"
+        f"• Ishlab topgan puli: **{s['earned_salary_cur']:,} so'm**\n"
+    )
+    if s["carryover_balance"] > 0:
+        msg += f"• O'tgan oydan jamg'arma: **+{s['carryover_balance']:,} so'm**\n"
+    elif s["carryover_balance"] < 0:
+        msg += f"• O'tgan oydan qarz: **-{abs(s['carryover_balance']):,} so'm**\n"
+
+    msg += (
+        f"• Shu davrda olgan avanslari: **{s['total_taken']:,} so'm**\n"
+        f"• Shu davrda olgan bonuslari: **{s['total_bonus']:,} so'm**\n"
+        f"• 👉 **Hozirgi sof qoldiq:** **{s['current_balance']:,} so'm**\n\n"
+    )
+
+    msg += "🧾 **Shu davrda olgan pullari (sana bo'yicha):**\n"
+    if not open_txs:
+        msg += "_Hozircha pul olinmagan._\n\n"
+    else:
+        for tx in open_txs[:15]:
+            t_lbl = "Avans" if tx["type"] == "avans" else "Bonus"
+            note_s = f" ({tx['note']})" if tx["note"] else ""
+            msg += f"  • `{tx['date']}` — {t_lbl}: **{tx['amount']:,} so'm**{note_s}\n"
+        msg += "\n"
+
+    # 2. O'TGAN OYLAR BO'YICHA TO'LIQ ARXIV TARIXI
+    msg += "━━━━━━━━━━━━━━━━━━━━\n"
+    msg += "📅 **2. O'TGAN OYLAR BO'YICHA TARIX:**\n"
+    if not archives:
+        msg += "_Hali yopilgan oyliklar tarixi yo'q._\n\n"
+    else:
+        for idx, arc in enumerate(archives[:10], 1):
+            p_month = arc.get("period_month") or arc.get("paid_date", "")[:7]
+            w_days = arc.get("worked_days")
+            days_txt = f"{w_days} kun ishlagan" if w_days is not None else arc.get("note", "")
+            msg += (
+                f"\n**{idx}) {p_month} oyi** ({days_txt})\n"
+                f"   • Oylik olgan sana: `{arc.get('paid_date', '')}`\n"
+                f"   • Qo'liga olgan oyligi: **{int(arc.get('paid_amount', 0)):,} so'm**\n"
+                f"   • O'sha oyda avans: {int(arc.get('total_taken', 0)):,} | Bonus: {int(arc.get('total_bonus', 0)):,}\n"
+            )
+            nc = int(arc.get("next_carryover", 0))
+            if nc > 0:
+                msg += f"   • Jamg'armaga o'tdi: +{nc:,} so'm\n"
+            elif nc < 0:
+                msg += f"   • Keyingi oyga qarz: -{abs(nc):,} so'm\n"
+
+    if archived_txs:
+        msg += "\n📜 **Avvalgi oylarda olingan avans/bonuslar:**\n"
+        for tx in archived_txs[:12]:
+            t_lbl = "Avans" if tx["type"] == "avans" else "Bonus"
+            note_s = f" ({tx['note']})" if tx["note"] else ""
+            msg += f"  • `{tx['date']}` — {t_lbl}: {tx['amount']:,} so'm{note_s}\n"
+
+    return msg
+
+
+async def handle_database_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+    if user_id not in ALL_ADMIN_IDS:
+        return
+    await query.answer()
+
+    branch = get_user_branch(user_id, context)
+
+    if query.data == "db_back":
+        workers = get_workers_by_branch(branch)
+        buttons = [
+            [
+                InlineKeyboardButton(
+                    f"👤 {name} (ID: {code})",
+                    callback_data=f"db_worker_{code}",
+                )
+            ]
+            for name, code, _, _, _, _, _, _ in workers
+        ]
+        await query.edit_message_text(
+            f"🗄 **MA'LUMOTLAR BAZASI ({BRANCH_LABELS[branch]})**\n"
+            f"Batafsil tarixini ko'rish uchun xodimni tanlang:",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(buttons),
+        )
+        return
+
+    if query.data.startswith("db_excel_"):
+        code = query.data.replace("db_excel_", "")
+        db_data = get_worker_full_database(code)
+        if not db_data:
+            return
+
+        s = db_data["summary"]
+        wb = openpyxl.Workbook()
+
+        # 1-varaq: Oyliklar tarixi + Joriy davr
+        ws1 = wb.active
+        ws1.title = "Oyliklar Tarixi"
+        headers1 = [
+            "Xodim",
+            "Filial",
+            "Davr (Oy)",
+            "Ishlagan kun",
+            "Stavka",
+            "Olingan Avans",
+            "Bonus",
+            "Qo'liga Berildi",
+            "Keyingi Oyga O'tdi",
+            "Sana",
+            "Izoh",
+        ]
+        ws1.append(headers1)
+        h_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+        h_font = Font(bold=True, color="FFFFFF")
+        for c in ws1[1]:
+            c.fill = h_fill
+            c.font = h_font
+
+        # Joriy davrni birinchi qatorga qo'shamiz
+        ws1.append(
+            [
+                s["name"],
+                BRANCH_LABELS[s["branch"]],
+                "JORIY (Yopilmagan)",
+                s["worked_days_cur"],
+                s["base_salary"],
+                s["total_taken"],
+                s["total_bonus"],
+                0,
+                s["current_balance"],
+                f"{s['start_date']} dan",
+                "Oylik tarqatilgan kundan beri",
+            ]
+        )
+
+        for arc in db_data["archives"]:
+            ws1.append(
+                [
+                    s["name"],
+                    BRANCH_LABELS[s["branch"]],
+                    arc.get("period_month", ""),
+                    arc.get("worked_days", ""),
+                    int(arc.get("base_salary", 0)),
+                    int(arc.get("total_taken", 0)),
+                    int(arc.get("total_bonus", 0)),
+                    int(arc.get("paid_amount", 0)),
+                    int(arc.get("next_carryover", 0)),
+                    arc.get("paid_date", ""),
+                    arc.get("note", ""),
+                ]
+            )
+
+        # 2-varaq: Barcha avans va bonuslar sanasi bilan
+        ws2 = wb.create_sheet(title="Avans va Bonuslar")
+        ws2.append(["Sana va Vaqt", "Turi", "Summa (so'm)", "Holati", "Izoh"])
+        for c in ws2[1]:
+            c.fill = h_fill
+            c.font = h_font
+
+        all_txs = db_data["open_txs"] + db_data["archived_txs"]
+        all_txs.sort(key=lambda x: x["date"], reverse=True)
+        for tx in all_txs:
+            ws2.append(
+                [
+                    tx["date"],
+                    "Avans" if tx["type"] == "avans" else "Bonus",
+                    tx["amount"],
+                    "Yopilgan (Arxiv)" if tx["is_archived"] else "Joriy (Yopilmagan)",
+                    tx["note"],
+                ]
+            )
+
+        for ws in (ws1, ws2):
+            for col in ws.columns:
+                max_len = max(len(str(cell.value or "")) for cell in col)
+                ws.column_dimensions[col[0].column_letter].width = max_len + 4
+
+        bio = io.BytesIO()
+        wb.save(bio)
+        bio.seek(0)
+        safe_name = s["name"].replace(" ", "_")
+        await query.message.reply_document(
+            document=bio,
+            filename=f"Baza_{safe_name}_{now_uz().strftime('%Y-%m-%d')}.xlsx",
+            caption=f"🗄 **{s['name']}** — to'liq ma'lumotlar bazasi (barcha oylar va avanslar tarixi).",
+            parse_mode="Markdown",
+        )
+        return
+
+    if query.data.startswith("db_worker_"):
+        code = query.data.replace("db_worker_", "")
+        db_data = get_worker_full_database(code)
+        if not db_data:
+            await query.edit_message_text("❌ Xodim ma'lumotlari topilmadi.")
+            return
+
+        msg = format_worker_db_message(db_data)
+        if len(msg) > 4000:
+            msg = msg[:3950] + "\n..."
+
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "📥 Xodim tarixini Excel (.xlsx) yuklash",
+                        callback_data=f"db_excel_{code}",
+                    )
+                ],
+                [InlineKeyboardButton("🔙 Xodimlar ro'yxatiga qaytish", callback_data="db_back")],
+            ]
+        )
+        await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=kb)
 
 
 async def check_worker_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1568,6 +1901,7 @@ def build_application():
         MessageHandler(filters.Regex("^⏸ Pauza / Ishga qaytarish$"), pause_menu),
         MessageHandler(filters.Regex("^📋 Ishchilar ro'yxati$"), list_workers),
         MessageHandler(filters.Regex("^💰 Oylik tarqatish$"), distribute_salary_menu),
+        MessageHandler(filters.Regex("^🗄 Ma'lumotlar bazasi$"), show_database_menu),
         MessageHandler(filters.Regex("^📂 Arxiv$"), show_archive_menu),
     ]
 
@@ -1622,6 +1956,12 @@ def build_application():
 
     app.add_handler(
         CallbackQueryHandler(
+            handle_database_callback,
+            pattern="^(db_worker_|db_back|db_excel_)",
+        )
+    )
+    app.add_handler(
+        CallbackQueryHandler(
             handle_archive_view,
             pattern="^(arch_view_|arch_back|arch_excel_)",
         )
@@ -1636,6 +1976,7 @@ def build_application():
     app.add_handler(MessageHandler(filters.Regex("^⏸ Pauza / Ishga qaytarish$"), pause_menu))
     app.add_handler(MessageHandler(filters.Regex("^📋 Ishchilar ro'yxati$"), list_workers))
     app.add_handler(MessageHandler(filters.Regex("^💰 Oylik tarqatish$"), distribute_salary_menu))
+    app.add_handler(MessageHandler(filters.Regex("^🗄 Ma'lumotlar bazasi$"), show_database_menu))
     app.add_handler(MessageHandler(filters.Regex("^📂 Arxiv$"), show_archive_menu))
     return app
 
