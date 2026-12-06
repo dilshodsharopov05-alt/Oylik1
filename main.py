@@ -343,6 +343,7 @@ def archive_worker_salary(id_code, paid_now):
     now = now_uz()
     period = f"{now.year}-{now.month:02d}"
     today_str = now.strftime("%Y-%m-%d")
+    next_start_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
     now_str = now.strftime("%Y-%m-%d %H:%M")
 
     note_text = f"Oylik ({summary['worked_days_cur']} kun ishladi — {summary['start_date']} dan {today_str} gacha)"
@@ -372,12 +373,16 @@ def archive_worker_salary(id_code, paid_now):
     for _, _, _, _, r_key in summary["transactions"]:
         fb_patch(f"reports/{r_key}", {"is_archived": True})
 
+    new_pauses = [{"paused_at": next_start_str, "resumed_at": None}] if summary["is_paused"] else []
+
     fb_patch(
         f"workers/{id_code}",
         {
             "carryover_balance": next_carryover,
             "is_paid_current": True,
             "last_paid_amount": paid_now,
+            "start_date": next_start_str,
+            "pauses": new_pauses,
         },
     )
 
@@ -387,14 +392,15 @@ def archive_worker_salary(id_code, paid_now):
 def reset_new_month_for_branch(branch):
     today_str = now_uz().strftime("%Y-%m-%d")
     workers = get_workers_by_branch(branch)
-    for _, code, _, _, is_paused, _, _, _ in workers:
-        new_pauses = [{"paused_at": today_str, "resumed_at": None}] if is_paused else []
+    for _, code, _, start_d, is_paused, _, _, _ in workers:
+        new_start = start_d if (start_d and start_d > today_str) else today_str
+        new_pauses = [{"paused_at": new_start, "resumed_at": None}] if is_paused else []
         fb_patch(
             f"workers/{code}",
             {
                 "is_paid_current": False,
                 "last_paid_amount": 0,
-                "start_date": today_str,
+                "start_date": new_start,
                 "pauses": new_pauses,
             },
         )
@@ -1022,7 +1028,7 @@ async def distribute_salary_menu(
     today_str = now.strftime("%Y-%m-%d")
     msg = (
         f"📊 **OYLIK TARQATISH ({BRANCH_LABELS[branch]})**\n"
-        f"📅 **Har oyning 1-sanasida oylik berish** (`{today_str}` gacha)\n"
+        f"📅 **Oylik olgach kunlar 0 dan boshlanadi** (`{today_str}` gacha)\n"
         f"👥 Oylik olmaganlar: **{len(unpaid_workers)}/{len(workers)} kishi**\n\n"
     )
     total_payout = 0
@@ -1110,7 +1116,7 @@ async def send_payout_notification(context, name, paid_now, next_carryover, tg_i
         context,
         tg_id,
         f"🎉 **Oylik hisob-kitobi yopildi!**\n"
-        f"📅 Har oyning 1-sanasida oylik berish (Ishlangan: {worked_days} kun)\n"
+        f"🔄 Ishlangan kunlar 0 dan boshlandi (Yopildi: {worked_days} kun)\n"
         f"💵 Qo'lingizga berilgan summa: **{paid_now:,} so'm**\n"
         f"{extra_msg}",
     )
@@ -1135,8 +1141,8 @@ async def handle_payout_callbacks(
     if data == "start_new_month":
         today_str, total_cnt = reset_new_month_for_branch(branch)
         await query.edit_message_text(
-            f"🔄 **{BRANCH_LABELS[branch]} filiali uchun YANGI OY boshlandi!**\n"
-            f"📅 Yangi hisob sanasi: `{today_str}`\n"
+            f"🔄 **{BRANCH_LABELS[branch]} filiali uchun YANGI OY ochildi!**\n"
+            f"📅 Sana: `{today_str}`\n"
             f"👥 Faollashtirilgan xodimlar: **{total_cnt} ta**\n\n"
             f"_(Barcha jamg'arma va qarz qoldiqlari saqlanib qoldi)._",
             parse_mode="Markdown",
@@ -1147,8 +1153,7 @@ async def handle_payout_callbacks(
         kb, rem_cnt, tot_cnt = build_payout_workers_keyboard(branch)
         await query.edit_message_text(
             f"💸 **Oylik tarqatish ({BRANCH_LABELS[branch]}):**\n"
-            f"📅 _Har oyning 1-sanasida oylik berish_\n"
-            f"Oylik olgan bola ro'yxatdan chiqib ketadi (Qoldi: **{rem_cnt}/{tot_cnt}**):",
+            f"🔄 _Oylik olgan bola ro'yxatdan chiqadi va kunlari 0 dan boshlanadi_ (Qoldi: **{rem_cnt}/{tot_cnt}**):",
             parse_mode="Markdown",
             reply_markup=kb,
         )
@@ -1162,7 +1167,7 @@ async def handle_payout_callbacks(
         if res:
             name, paid, next_carry, tg_id, w_days = res
             await query.answer(
-                f"✅ {name} shu kungacha ishlagan ({paid:,} so'm) pulini oldi!",
+                f"✅ {name} oyligini oldi ({paid:,} so'm) va hisobi 0 dan boshlandi!",
                 show_alert=True,
             )
             await send_payout_notification(context, name, paid, next_carry, tg_id, w_days)
@@ -1191,7 +1196,7 @@ async def handle_payout_callbacks(
         else:
             await query.edit_message_text(
                 f"💸 **Oylik tarqatish ({BRANCH_LABELS[branch]}):**\n"
-                f"📅 _Har oyning 1-sanasida oylik berish_ (Qolganlar: **{rem_cnt}/{tot_cnt}**)",
+                f"🔄 _Oylik olgach kunlar 0 dan boshlanadi_ (Qolganlar: **{rem_cnt}/{tot_cnt}**)",
                 parse_mode="Markdown",
                 reply_markup=kb,
             )
@@ -1210,7 +1215,7 @@ async def handle_payout_callbacks(
         await query.edit_message_text(
             f"💰 **Qisman berish / Jamg'arish**\n"
             f"👤 Xodim: **{s['name']}** ({BRANCH_LABELS[s['branch']]})\n"
-            f"📅 _Har oyning 1-sanasida oylik berish_\n"
+            f"🔄 _Tasdiqlangach kunlar 0 dan boshlanadi_\n"
             f"📊 {bal_info}\n\n"
             f"Xodimning qo'liga berilgan summani faqat raqamda kiriting\n"
             f"_(Qolgan qismi yoki qarzi avtomatik keyingi oyga o'tadi. Agar qarz bo'lsa va pul berilmasa `0` yuboring)_:",
@@ -1258,7 +1263,7 @@ async def finish_partial_payout(update: Update, context: ContextTypes.DEFAULT_TY
                 ]
             )
             await update.message.reply_text(
-                f"✅ **{name}** oyligini oldi va ro'yxatdan chiqdi!\n"
+                f"✅ **{name}** oyligini oldi va kunlari 0 dan boshlandi!\n"
                 f"💵 Qo'liga berildi: **{paid:,} so'm**\n"
                 f"{status_line}\n\n"
                 f"🎉 **Barcha {tot_cnt} ta xodimga oylik tarqatildi!**\n"
@@ -1268,7 +1273,7 @@ async def finish_partial_payout(update: Update, context: ContextTypes.DEFAULT_TY
             )
         else:
             await update.message.reply_text(
-                f"✅ **{name}** oyligini oldi va ro'yxatdan chiqdi!\n"
+                f"✅ **{name}** oyligini oldi va kunlari 0 dan boshlandi!\n"
                 f"💵 Qo'liga berildi: **{paid:,} so'm**\n"
                 f"{status_line}\n\n"
                 f"📋 Ro'yxatda qolganlar (**{rem_cnt}/{tot_cnt}**):",
