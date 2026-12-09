@@ -1,10 +1,15 @@
 import asyncio
 import calendar
+import hashlib
+import hmac
 import io
+import json
 import logging
 import os
 import random
+import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl
 from aiohttp import web
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -35,6 +40,7 @@ logging.basicConfig(
 
 # --- SOZLAMALAR ---
 TELEGRAM_TOKEN = os.environ.get("BOT_TOKEN")
+FIREBASE_SECRET = os.environ.get("FIREBASE_SECRET", "")
 PORT = int(os.environ.get("PORT", 8080))
 
 ADMIN_NAMES = {
@@ -55,6 +61,9 @@ WEBAPP_URL = "https://dilshodsharopov05-alt.github.io/Oylik-bot/"
 
 UZ_TZ = timezone(timedelta(hours=5))
 
+# Brute-force himoyasi (user_id -> {"fails": int, "blocked_until": float})
+WORKER_LOGIN_ATTEMPTS = {}
+
 
 def now_uz():
     return datetime.now(UZ_TZ).replace(tzinfo=None)
@@ -66,10 +75,57 @@ def get_user_branch(user_id, context: ContextTypes.DEFAULT_TYPE):
     return context.user_data["active_branch"]
 
 
+# --- TELEGRAM WEBAPP INITDATA KRIPTOGRAFIK TEKSHIRUVI ---
+def verify_telegram_webapp_user(init_data_raw: str):
+    if not init_data_raw or not TELEGRAM_TOKEN:
+        return None
+    try:
+        parsed = dict(parse_qsl(init_data_raw, keep_blank_values=True))
+        received_hash = parsed.pop("hash", None)
+        if not received_hash:
+            return None
+
+        auth_date = int(parsed.get("auth_date", "0"))
+        if time.time() - auth_date > 86400:
+            return None
+
+        data_check_string = "\n".join(
+            f"{k}={v}" for k, v in sorted(parsed.items())
+        )
+        secret_key = hmac.new(
+            b"WebAppData", TELEGRAM_TOKEN.encode("utf-8"), hashlib.sha256
+        ).digest()
+        calculated_hash = hmac.new(
+            secret_key, data_check_string.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+
+        if not hmac.compare_digest(calculated_hash, received_hash):
+            return None
+
+        user_json = parsed.get("user")
+        if not user_json:
+            return None
+        user_obj = json.loads(user_json)
+        uid = int(user_obj.get("id", 0))
+        if uid not in ALL_ADMIN_IDS:
+            return None
+        return {"id": uid, "name": ADMIN_NAMES[uid]}
+    except Exception as e:
+        logging.warning(f"WebApp auth xatosi: {e}")
+        return None
+
+
 # --- FIREBASE REALTIME DATABASE FUNKSIYALARI ---
+def _fb_url(path):
+    base = f"{FIREBASE_URL}/{path}.json"
+    if FIREBASE_SECRET:
+        return f"{base}?auth={FIREBASE_SECRET}"
+    return base
+
+
 def fb_get(path):
     try:
-        res = requests.get(f"{FIREBASE_URL}/{path}.json", timeout=10)
+        res = requests.get(_fb_url(path), timeout=10)
         return res.json()
     except Exception as e:
         logging.error(f"Firebase GET xatosi ({path}): {e}")
@@ -78,7 +134,7 @@ def fb_get(path):
 
 def fb_put(path, data):
     try:
-        res = requests.put(f"{FIREBASE_URL}/{path}.json", json=data, timeout=10)
+        res = requests.put(_fb_url(path), json=data, timeout=10)
         return res.json()
     except Exception as e:
         logging.error(f"Firebase PUT xatosi ({path}): {e}")
@@ -87,7 +143,7 @@ def fb_put(path, data):
 
 def fb_patch(path, data):
     try:
-        res = requests.patch(f"{FIREBASE_URL}/{path}.json", json=data, timeout=10)
+        res = requests.patch(_fb_url(path), json=data, timeout=10)
         return res.json()
     except Exception as e:
         logging.error(f"Firebase PATCH xatosi ({path}): {e}")
@@ -96,7 +152,7 @@ def fb_patch(path, data):
 
 def fb_post(path, data):
     try:
-        res = requests.post(f"{FIREBASE_URL}/{path}.json", json=data, timeout=10)
+        res = requests.post(_fb_url(path), json=data, timeout=10)
         return res.json()
     except Exception as e:
         logging.error(f"Firebase POST xatosi ({path}): {e}")
@@ -105,7 +161,7 @@ def fb_post(path, data):
 
 def fb_delete(path):
     try:
-        requests.delete(f"{FIREBASE_URL}/{path}.json", timeout=10)
+        requests.delete(_fb_url(path), timeout=10)
         return True
     except Exception as e:
         logging.error(f"Firebase DELETE xatosi ({path}): {e}")
@@ -148,6 +204,14 @@ def bind_worker_telegram(id_code, tg_user_id):
     fb_patch(f"workers/{id_code}", {"tg_user_id": tg_user_id})
 
 
+def unbind_worker_telegram(id_code):
+    w = fb_get(f"workers/{id_code}")
+    if not w:
+        return None
+    fb_patch(f"workers/{id_code}", {"tg_user_id": None})
+    return w.get("name", id_code)
+
+
 def get_workers_by_branch(branch):
     data = fb_get("workers") or {}
     result = []
@@ -170,9 +234,11 @@ def get_workers_by_branch(branch):
     return result
 
 
-def delete_worker(id_code, allowed_branch):
+def delete_worker(id_code, allowed_branch=None):
     w = fb_get(f"workers/{id_code}")
-    if not w or (w.get("branch") or "labzak") != allowed_branch:
+    if not w:
+        return False
+    if allowed_branch and (w.get("branch") or "labzak") != allowed_branch:
         return False
     fb_delete(f"workers/{id_code}")
     reports = fb_get("reports") or {}
@@ -558,14 +624,199 @@ def build_full_backup_excel():
     return bio
 
 
-async def notify_worker(context: ContextTypes.DEFAULT_TYPE, tg_id, text):
+async def notify_worker_raw(bot, tg_id, text):
     if tg_id:
         try:
-            await context.bot.send_message(
-                chat_id=tg_id, text=text, parse_mode="Markdown"
-            )
+            await bot.send_message(chat_id=tg_id, text=text, parse_mode="Markdown")
         except Exception as e:
             logging.warning(f"Xodimga xabar yuborilmadi ({tg_id}): {e}")
+
+
+async def notify_worker(context: ContextTypes.DEFAULT_TYPE, tg_id, text):
+    await notify_worker_raw(context.bot, tg_id, text)
+
+
+# --- XAVFSIZ WEBAPP REST API ENDPOINTLARI ---
+CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-Telegram-Init-Data",
+}
+
+
+async def api_options(request):
+    return web.Response(status=204, headers=CORS_HEADERS)
+
+
+async def api_get_state(request):
+    init_data = request.headers.get("X-Telegram-Init-Data", "")
+    admin = verify_telegram_webapp_user(init_data)
+    if not admin:
+        return web.json_response(
+            {"ok": False, "error": "Ruxsat yo'q (Noto'g'ri Telegram imzosi)"},
+            status=401,
+            headers=CORS_HEADERS,
+        )
+
+    return web.json_response(
+        {
+            "ok": True,
+            "admin": admin,
+            "workers": fb_get("workers") or {},
+            "reports": fb_get("reports") or {},
+            "archive": fb_get("salary_archive") or {},
+        },
+        headers=CORS_HEADERS,
+    )
+
+
+async def api_action(request):
+    init_data = request.headers.get("X-Telegram-Init-Data", "")
+    admin = verify_telegram_webapp_user(init_data)
+    if not admin:
+        return web.json_response(
+            {"ok": False, "error": "Ruxsat yo'q (Noto'g'ri Telegram imzosi)"},
+            status=401,
+            headers=CORS_HEADERS,
+        )
+
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Noto'g'ri JSON"}, status=400, headers=CORS_HEADERS)
+
+    action = body.get("action")
+    bot = request.app["bot"]
+
+    if action == "add_worker":
+        name = str(body.get("name", "")).strip()
+        salary = int(body.get("salary", 0))
+        branch = body.get("branch", "labzak")
+        if not name or salary <= 0 or branch not in BRANCH_LABELS:
+            return web.json_response({"ok": False, "error": "Ma'lumotlar noto'g'ri"}, status=400, headers=CORS_HEADERS)
+        code, start_d = add_worker(name, salary, branch=branch)
+        return web.json_response({"ok": True, "code": code, "start_date": start_d}, headers=CORS_HEADERS)
+
+    if action == "edit_salary":
+        code = str(body.get("code", ""))
+        new_sal = int(body.get("salary", 0))
+        worker = get_worker_summary(code)
+        if not worker or new_sal <= 0:
+            return web.json_response({"ok": False, "error": "Xodim yoki summa topilmadi"}, status=400, headers=CORS_HEADERS)
+        update_worker_salary(code, new_sal)
+        await notify_worker_raw(
+            bot,
+            worker["tg_user_id"],
+            f"📢 **Stavkangiz yangilandi!**\nSizning 1 oylik (100%) maoshingiz **{new_sal:,} so'm** etib belgilandi.",
+        )
+        return web.json_response({"ok": True}, headers=CORS_HEADERS)
+
+    if action == "toggle_pause":
+        code = str(body.get("code", ""))
+        res = toggle_worker_pause(code)
+        if not res:
+            return web.json_response({"ok": False, "error": "Xodim topilmadi"}, status=404, headers=CORS_HEADERS)
+        name, new_state, t_date, tg_id = res
+        if new_state == "paused":
+            await notify_worker_raw(
+                bot,
+                tg_id,
+                f"⏸ **Sizning hisobingiz pauzaga qo'yildi ({t_date})**\nIshga qaytguningizcha kunlik oylik yozilishi vaqtincha to'xtatildi.",
+            )
+        else:
+            await notify_worker_raw(
+                bot,
+                tg_id,
+                f"🟢 **Siz yana ishga qaytarildingiz ({t_date})**\nBugundan boshlab kunlik oylik hisoblanishi davom etadi.",
+            )
+        return web.json_response({"ok": True, "state": new_state}, headers=CORS_HEADERS)
+
+    if action == "unbind_tg":
+        code = str(body.get("code", ""))
+        w_name = unbind_worker_telegram(code)
+        if not w_name:
+            return web.json_response({"ok": False, "error": "Xodim topilmadi"}, status=404, headers=CORS_HEADERS)
+        return web.json_response({"ok": True, "name": w_name}, headers=CORS_HEADERS)
+
+    if action == "delete_worker":
+        code = str(body.get("code", ""))
+        if not delete_worker(code):
+            return web.json_response({"ok": False, "error": "Xodim topilmadi"}, status=404, headers=CORS_HEADERS)
+        return web.json_response({"ok": True}, headers=CORS_HEADERS)
+
+    if action == "add_transaction":
+        code = str(body.get("code", ""))
+        amount = int(body.get("amount", 0))
+        t_type = body.get("type", "avans")
+        note = str(body.get("note", "")).strip()
+        custom_date = body.get("date")
+        worker = get_worker_summary(code)
+        if not worker or amount <= 0 or t_type not in ("avans", "bonus", "jarima"):
+            return web.json_response({"ok": False, "error": "Noto'g'ri ma'lumot"}, status=400, headers=CORS_HEADERS)
+        saved_dt = add_transaction(code, amount, t_type, note, branch=worker["branch"], custom_date_str=custom_date)
+        updated = get_worker_summary(code)
+        label_uz = tx_type_label(t_type)
+        note_line = f"\n📝 Izoh: {note}" if note else ""
+        await notify_worker_raw(
+            bot,
+            updated["tg_user_id"],
+            f"💳 **Hisobingizda yangi amaliyot!** ({BRANCH_LABELS[worker['branch']]})\n"
+            f"📌 Turi: **{label_uz}**\n"
+            f"💵 Summa: **{amount:,} so'm**\n"
+            f"📅 Sana: `{saved_dt}`{note_line}\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"💰 Bugungi kunga jami sof qoldiq: **{updated['current_balance']:,} so'm**",
+        )
+        return web.json_response({"ok": True}, headers=CORS_HEADERS)
+
+    if action == "delete_transaction":
+        key = str(body.get("key", ""))
+        deleted = delete_transaction_by_key(key)
+        if not deleted:
+            return web.json_response({"ok": False, "error": "Yozuv topilmadi"}, status=404, headers=CORS_HEADERS)
+        updated = get_worker_summary(deleted.get("worker_id_code"))
+        if updated:
+            await notify_worker_raw(
+                bot,
+                updated["tg_user_id"],
+                f"🗑 **Hisobingizdan xato yozuv o'chirildi!**\n"
+                f"📌 Bekor qilingan {tx_type_label(deleted.get('type'))}: **{int(deleted.get('amount', 0)):,} so'm**\n"
+                f"━━━━━━━━━━━━━━\n"
+                f"💰 Yangilangan sof qoldiq: **{updated['current_balance']:,} so'm**",
+            )
+        return web.json_response({"ok": True}, headers=CORS_HEADERS)
+
+    if action == "payout":
+        code = str(body.get("code", ""))
+        paid_now = int(body.get("paid_now", 0))
+        res = archive_worker_salary(code, paid_now=paid_now)
+        if not res:
+            return web.json_response({"ok": False, "error": "Xodim topilmadi"}, status=404, headers=CORS_HEADERS)
+        name, paid, next_carryover, tg_id, w_days = res
+        if next_carryover > 0:
+            extra_msg = f"📦 **Jamg'armaga (keyingi oyga) o'tkazildi:** +{next_carryover:,} so'm"
+        elif next_carryover < 0:
+            extra_msg = f"⚠️ **Keyingi oyga o'tgan qarz:** -{abs(next_carryover):,} so'm"
+        else:
+            extra_msg = "✅ Hisob 0 balans bilan yopildi."
+        await notify_worker_raw(
+            bot,
+            tg_id,
+            f"🎉 **Oylik hisob-kitobi yopildi!**\n"
+            f"🔄 Ishlangan kunlar 0 dan boshlandi (Yopildi: {w_days} kun)\n"
+            f"💵 Qo'lingizga berilgan summa: **{paid:,} so'm**\n"
+            f"{extra_msg}",
+        )
+        return web.json_response({"ok": True}, headers=CORS_HEADERS)
+
+    if action == "start_new_month":
+        branch = body.get("branch", "labzak")
+        if branch not in BRANCH_LABELS:
+            return web.json_response({"ok": False, "error": "Filial noto'g'ri"}, status=400, headers=CORS_HEADERS)
+        reset_new_month_for_branch(branch)
+        return web.json_response({"ok": True}, headers=CORS_HEADERS)
+
+    return web.json_response({"ok": False, "error": "Noma'lum amal"}, status=400, headers=CORS_HEADERS)
 
 
 # --- HAR OYNING 1-SANASI 09:00 AVTOMATIK ESLATMA VA BACKUP ---
@@ -894,7 +1145,7 @@ async def show_database_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     await update.message.reply_text(
         f"🗄 **MA'LUMOTLAR BAZASI ({BRANCH_LABELS[branch]})**\n"
-        f"Qaysi ishchi qaysi oyda qancha ishlagani, qaysi sanada necha pul olgani va oxirgi oylikdan beri hisobini ko'rish uchun xodimni tanlang:",
+        f"Batafsil tarixini ko'rish va Telegram ulanishini boshqarish uchun xodimni tanlang:",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(buttons),
     )
@@ -911,10 +1162,12 @@ def format_worker_db_message(db_data):
 
     today_str = now_uz().strftime("%Y-%m-%d")
     holat = "⏸ PAUZADA" if s["is_paused"] else "🟢 ISHLAMOQDA"
+    tg_status = f"Ulangan (`{s['tg_user_id']}`)" if s["tg_user_id"] else "Ulanmagan"
 
     msg = (
         f"🗄 **MA'LUMOTLAR BAZASI — {s['name']}**\n"
-        f"🏢 Filial: **{BRANCH_LABELS[s['branch']]}** | 🔑 ID: `{s['tg_user_id'] or 'Ulanmagan'}`\n"
+        f"🏢 Filial: **{BRANCH_LABELS[s['branch']]}** | 🔑 ID: `{s['code']}`\n"
+        f"🔔 Telegram: {tg_status}\n"
         f"📌 Holati: {holat} | 💰 Stavka: **{s['base_salary']:,} so'm**\n"
         f"━━━━━━━━━━━━━━━━━━━━\n\n"
     )
@@ -1014,6 +1267,26 @@ async def handle_database_callback(update: Update, context: ContextTypes.DEFAULT
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(buttons),
         )
+        return
+
+    if query.data.startswith("db_unbind_"):
+        code = query.data.replace("db_unbind_", "")
+        w_name = unbind_worker_telegram(code)
+        if w_name:
+            await query.answer(f"🔓 {w_name} ning Telegram ulanishi uzildi!", show_alert=True)
+        db_data = get_worker_full_database(code)
+        if db_data:
+            msg = format_worker_db_message(db_data)
+            kb_rows = [
+                [
+                    InlineKeyboardButton(
+                        "📥 Xodim tarixini Excel (.xlsx) yuklash",
+                        callback_data=f"db_excel_{code}",
+                    )
+                ],
+                [InlineKeyboardButton("🔙 Xodimlar ro'yxatiga qaytish", callback_data="db_back")],
+            ]
+            await query.edit_message_text(msg[:4000], parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb_rows))
         return
 
     if query.data.startswith("db_excel_"):
@@ -1131,6 +1404,15 @@ async def handle_database_callback(update: Update, context: ContextTypes.DEFAULT
             msg = msg[:3950] + "\n..."
 
         kb_rows = []
+        if db_data["summary"]["tg_user_id"]:
+            kb_rows.append(
+                [
+                    InlineKeyboardButton(
+                        "🔓 Telegram ulanishini uzish (Qayta ulash uchun)",
+                        callback_data=f"db_unbind_{code}",
+                    )
+                ]
+            )
         if db_data["open_txs"]:
             kb_rows.append(
                 [
@@ -1154,6 +1436,18 @@ async def handle_database_callback(update: Update, context: ContextTypes.DEFAULT
 
 
 async def check_worker_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_tg_id = update.effective_user.id
+    now_ts = time.time()
+
+    # Brute-force tekshiruvi
+    rec = WORKER_LOGIN_ATTEMPTS.get(user_tg_id)
+    if rec and rec.get("blocked_until", 0) > now_ts:
+        rem_min = int((rec["blocked_until"] - now_ts) // 60) + 1
+        await update.message.reply_text(
+            f"⛔️ Juda ko'p noto'g'ri urinish! Xavfsizlik uchun {rem_min} daqiqadan keyin urinib ko'ring."
+        )
+        return WORKER_CHECK_ID
+
     text = update.message.text.strip()
     if text == "🔍 Hisobimni tekshirish":
         await update.message.reply_text("7 xonali ID kodingizni kiriting:")
@@ -1167,14 +1461,27 @@ async def check_worker_stats(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     data = get_worker_summary(text)
     if not data:
+        fails = (rec.get("fails", 0) if rec else 0) + 1
+        blocked_until = now_ts + 900 if fails >= 5 else 0
+        WORKER_LOGIN_ATTEMPTS[user_tg_id] = {"fails": fails, "blocked_until": blocked_until}
         await update.message.reply_text(
             "❌ Bunday ID kod topilmadi. Qaytadan kiriting:"
         )
         return WORKER_CHECK_ID
 
-    user_tg_id = update.effective_user.id
+    # ID o'g'irlanishidan himoya: agar ID boshqa Telegram akkauntga ulangan bo'lsa, bloklash
+    if data["tg_user_id"] and int(data["tg_user_id"]) != int(user_tg_id):
+        await update.message.reply_text(
+            "🔒 **Ushbu ID kod allaqachon boshqa Telegram hisobiga ulangan!**\n"
+            "Agar telefon raqamingizni almashtirgan bo'lsangiz, bosh administratordan (Dilshodbek yoki Anvar) Telegram ulanishini uzib berishni so'rang.",
+            parse_mode="Markdown",
+        )
+        return WORKER_CHECK_ID
+
+    WORKER_LOGIN_ATTEMPTS.pop(user_tg_id, None)
+
     newly_bound = False
-    if data["tg_user_id"] != user_tg_id:
+    if not data["tg_user_id"]:
         bind_worker_telegram(text, user_tg_id)
         newly_bound = True
 
@@ -1191,7 +1498,7 @@ async def check_worker_stats(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     msg = ""
     if newly_bound:
-        msg += "🔔 _Telegram hisobingiz ushbu ID ga ulandi! Endi barcha o'zgarishlar haqida avtomatik xabar olasiz._\n\n"
+        msg += "🔔 _Telegram hisobingiz ushbu ID ga himoyalangan holda biriktirildi! Endi faqat sizning akkauntingizdan kirish mumkin._\n\n"
 
     carry_line = format_carryover_line(data["carryover_balance"])
 
@@ -2305,7 +2612,7 @@ def build_application():
     app.add_handler(
         CallbackQueryHandler(
             handle_database_callback,
-            pattern="^(db_worker_|db_back|db_excel_)",
+            pattern="^(db_worker_|db_back|db_excel_|db_unbind_)",
         )
     )
     app.add_handler(
@@ -2331,13 +2638,21 @@ def build_application():
 
 # --- UPTIMEROBOT UCHUN AIOHTTP VEB-SERVER VA TELEGRAM POLLING ---
 async def health_check(request):
-    return web.Response(text="Ishchilar Nazorati Boti (Labzak & Qoraqamish) 24/7 online!", status=200)
+    return web.Response(text="Ishchilar Nazorati Boti (Himoyalangan API) 24/7 online!", status=200)
 
 
 async def run_bot_and_server():
+    bot_app = build_application()
+    await bot_app.initialize()
+
     web_app = web.Application()
+    web_app["bot"] = bot_app.bot
     web_app.router.add_get("/", health_check)
     web_app.router.add_get("/health", health_check)
+    web_app.router.add_route("OPTIONS", "/api/state", api_options)
+    web_app.router.add_route("OPTIONS", "/api/action", api_options)
+    web_app.router.add_get("/api/state", api_get_state)
+    web_app.router.add_post("/api/action", api_action)
 
     runner = web.AppRunner(web_app)
     await runner.setup()
@@ -2345,8 +2660,6 @@ async def run_bot_and_server():
     await site.start()
     logging.info(f"Aiohttp veb-server {PORT}-portda ishga tushdi.")
 
-    bot_app = build_application()
-    await bot_app.initialize()
     await bot_app.start()
     await bot_app.bot.delete_webhook(drop_pending_updates=True)
     try:
