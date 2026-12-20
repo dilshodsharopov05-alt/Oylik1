@@ -38,6 +38,8 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+# httpx har bir so'rov URL'ini (ichida BOT_TOKEN bor) logga yozardi — tokenni yashiramiz
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # --- SOZLAMALAR ---
 TELEGRAM_TOKEN = os.environ.get("BOT_TOKEN")
