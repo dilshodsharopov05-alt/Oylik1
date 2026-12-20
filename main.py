@@ -19,6 +19,7 @@ from telegram import (
     InlineKeyboardMarkup,
     KeyboardButton,
     MenuButtonDefault,
+    MenuButtonWebApp,
     ReplyKeyboardMarkup,
     Update,
     WebAppInfo,
@@ -1086,7 +1087,7 @@ async def send_monthly_report(bot, now):
 ADMIN_MENU_REGEX = (
     "^(➕ Ishchi qo'shish|🗑 Ishchini o'chirish|💸 Pul berish \\(Avans/Bonus/Jarima\\)|"
     "✏️ Stavkani tahrirlash|⏸ Pauza / Ishga qaytarish|📋 Ishchilar ro'yxati|"
-    "💰 Oylik tarqatish|📂 Arxiv|🗄 Ma'lumotlar bazasi|🏢 Filial: Labzak|🏢 Filial: Qoraqamish)"
+    "💰 Oylik tarqatish|📂 Arxiv|🗄 Ma'lumotlar bazasi|🏢 Filial: Labzak|🏢 Filial: Qoraqamish|🌐 Panelni ochish)"
 )
 
 
@@ -1104,7 +1105,7 @@ def get_admin_menu(branch):
         ["💸 Pul berish (Avans/Bonus/Jarima)", "✏️ Stavkani tahrirlash"],
         ["⏸ Pauza / Ishga qaytarish", "📋 Ishchilar ro'yxati"],
         ["💰 Oylik tarqatish", "🗄 Ma'lumotlar bazasi"],
-        ["📂 Arxiv"],
+        ["📂 Arxiv", "🌐 Panelni ochish"],
     ]
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True)
 
@@ -1122,16 +1123,47 @@ def format_carryover_line(carry):
     return ""
 
 
+def webapp_inline_keyboard():
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🌐 WebApp panelni ochish", web_app=WebAppInfo(url=WEBAPP_URL))]]
+    )
+
+
+async def set_admin_menu_button(bot, chat_id):
+    """Adminlar chatidagi pastki chap "Menu" tugmasini WebApp panelga aylantiradi."""
+    try:
+        await bot.set_chat_menu_button(
+            chat_id=chat_id,
+            menu_button=MenuButtonWebApp(text="🌐 Panel", web_app=WebAppInfo(url=WEBAPP_URL)),
+        )
+    except Exception as e:
+        logging.warning(f"Menu tugmasi o'rnatilmadi ({chat_id}): {e}")
+
+
+async def open_webapp_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in ALL_ADMIN_IDS:
+        return ConversationHandler.END
+    await update.message.reply_text(
+        "🌐 Admin panelni ochish uchun quyidagi tugmani bosing:",
+        reply_markup=webapp_inline_keyboard(),
+    )
+    return ConversationHandler.END
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
 
-    try:
-        await context.bot.set_chat_menu_button(
-            chat_id=update.effective_chat.id,
-            menu_button=MenuButtonDefault(),
-        )
-    except Exception:
-        pass
+    if user_id in ALL_ADMIN_IDS and update.effective_chat.type == "private":
+        await set_admin_menu_button(context.bot, update.effective_chat.id)
+    else:
+        try:
+            await context.bot.set_chat_menu_button(
+                chat_id=update.effective_chat.id,
+                menu_button=MenuButtonDefault(),
+            )
+        except Exception:
+            pass
 
     if user_id in ALL_ADMIN_IDS:
         branch = get_user_branch(user_id, context)
@@ -1148,6 +1180,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Kerakli bo'limni tanlang:",
             parse_mode="Markdown",
             reply_markup=get_admin_menu(branch),
+        )
+        await update.message.reply_text(
+            "🌐 WebApp admin panel:", reply_markup=webapp_inline_keyboard()
         )
     else:
         await update.message.reply_text(
@@ -2848,6 +2883,8 @@ def build_application():
         MessageHandler(filters.Regex("^💰 Oylik tarqatish$"), distribute_salary_menu),
         MessageHandler(filters.Regex("^🗄 Ma'lumotlar bazasi$"), show_database_menu),
         MessageHandler(filters.Regex("^📂 Arxiv$"), show_archive_menu),
+        MessageHandler(filters.Regex("^🌐 Panelni ochish$"), open_webapp_handler),
+        CommandHandler("panel", open_webapp_handler),
     ]
 
     conv_handler = ConversationHandler(
@@ -2932,6 +2969,8 @@ def build_application():
     app.add_handler(MessageHandler(filters.Regex("^💰 Oylik tarqatish$"), distribute_salary_menu))
     app.add_handler(MessageHandler(filters.Regex("^🗄 Ma'lumotlar bazasi$"), show_database_menu))
     app.add_handler(MessageHandler(filters.Regex("^📂 Arxiv$"), show_archive_menu))
+    app.add_handler(MessageHandler(filters.Regex("^🌐 Panelni ochish$"), open_webapp_handler))
+    app.add_handler(CommandHandler("panel", open_webapp_handler))
     app.add_handler(MessageHandler(filters.Regex(r"^\s*\d{7}\s*$"), worker_id_without_start))
     app.add_handler(CallbackQueryHandler(stale_callback))
     app.add_error_handler(error_handler)
@@ -2968,6 +3007,9 @@ async def run_bot_and_server():
         await bot_app.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
     except Exception:
         pass
+    # Adminlarga /start bosmasdan ham pastki "Panel" tugmasi ko'rinsin
+    for admin_id in ALL_ADMIN_IDS:
+        await set_admin_menu_button(bot_app.bot, admin_id)
     await bot_app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
     logging.info("Telegram bot polling rejimida ishga tushdi!")
 
