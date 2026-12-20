@@ -23,6 +23,7 @@ from telegram import (
     Update,
     WebAppInfo,
 )
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -123,57 +124,106 @@ def _fb_url(path):
     return base
 
 
-def fb_get(path):
+class FirebaseError(Exception):
+    pass
+
+
+def _fb_request(method, path, data=None, strict=False):
+    """Firebase so'rovi. Xato bo'lsa None qaytaradi (strict=True bo'lsa FirebaseError)."""
     try:
-        res = requests.get(_fb_url(path), timeout=10)
+        res = requests.request(method, _fb_url(path), json=data, timeout=10)
+        if res.status_code != 200:
+            raise FirebaseError(f"HTTP {res.status_code}: {res.text[:200]}")
         return res.json()
     except Exception as e:
-        logging.error(f"Firebase GET xatosi ({path}): {e}")
+        logging.error(f"Firebase {method} xatosi ({path}): {e}")
+        if strict:
+            raise FirebaseError(str(e))
         return None
+
+
+def fb_get(path, strict=False):
+    return _fb_request("GET", path, strict=strict)
 
 
 def fb_put(path, data):
-    try:
-        res = requests.put(_fb_url(path), json=data, timeout=10)
-        return res.json()
-    except Exception as e:
-        logging.error(f"Firebase PUT xatosi ({path}): {e}")
-        return None
+    return _fb_request("PUT", path, data)
 
 
 def fb_patch(path, data):
-    try:
-        res = requests.patch(_fb_url(path), json=data, timeout=10)
-        return res.json()
-    except Exception as e:
-        logging.error(f"Firebase PATCH xatosi ({path}): {e}")
-        return None
+    return _fb_request("PATCH", path, data)
 
 
 def fb_post(path, data):
-    try:
-        res = requests.post(_fb_url(path), json=data, timeout=10)
-        return res.json()
-    except Exception as e:
-        logging.error(f"Firebase POST xatosi ({path}): {e}")
-        return None
+    return _fb_request("POST", path, data)
 
 
 def fb_delete(path):
     try:
-        requests.delete(_fb_url(path), timeout=10)
+        res = requests.delete(_fb_url(path), timeout=10)
+        if res.status_code != 200:
+            raise FirebaseError(f"HTTP {res.status_code}: {res.text[:200]}")
         return True
     except Exception as e:
         logging.error(f"Firebase DELETE xatosi ({path}): {e}")
         return False
 
 
+def md(text):
+    """Telegram Markdown (V1) uchun foydalanuvchi matnini xavfsiz qilish (_ * ` [ belgilar)."""
+    s = str(text if text is not None else "")
+    for ch in ("_", "*", "`", "["):
+        s = s.replace(ch, "\\" + ch)
+    return s
+
+
+def split_long_message(text, limit=3900):
+    """Telegram 4096 belgidan uzun xabarlarni qatorlar bo'yicha bo'laklaydi."""
+    parts = []
+    cur = ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if len(cur) + len(line) + 1 > limit:
+            parts.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        parts.append(cur)
+    return parts or [""]
+
+
+def truncate_message(text, limit=3900):
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n", 0, limit)
+    if cut <= 0:
+        cut = limit
+    return text[:cut] + "\n..."
+
+
+async def reply_long(message, text, **kwargs):
+    """Uzun xabarni bo'laklab yuboradi; klaviatura faqat oxirgi bo'lakka qo'yiladi."""
+    reply_markup = kwargs.pop("reply_markup", None)
+    parts = split_long_message(text)
+    for i, part in enumerate(parts):
+        is_last = i == len(parts) - 1
+        await message.reply_text(part, reply_markup=reply_markup if is_last else None, **kwargs)
+
+
 def generate_unique_id():
-    workers = fb_get("workers") or {}
-    while True:
+    # Har bir kodni alohida tekshiramiz: Firebase javob bermasa xato ko'taramiz,
+    # aks holda mavjud xodim ustiga yozib yuborish (ma'lumot yo'qotish) xavfi bor edi.
+    for _ in range(50):
         code = str(random.randint(1000000, 9999999))
-        if code not in workers:
+        if fb_get(f"workers/{code}", strict=True) is None and fb_get(f"deleted_workers/{code}", strict=True) is None:
             return code
+    raise FirebaseError("Bo'sh ID topilmadi")
 
 
 def add_worker(name, salary, branch="labzak"):
@@ -192,12 +242,38 @@ def add_worker(name, salary, branch="labzak"):
         "tg_user_id": None,
         "pauses": [],
     }
-    fb_put(f"workers/{code}", worker_data)
+    if fb_put(f"workers/{code}", worker_data) is None:
+        raise FirebaseError("Xodim saqlanmadi")
     return code, today_str
 
 
 def update_worker_salary(id_code, new_salary):
-    fb_patch(f"workers/{id_code}", {"salary": new_salary})
+    """Stavkani o'zgartiradi va o'zgarish tarixini saqlaydi.
+
+    Avval yangi stavka butun joriy davrga (o'tgan kunlarga ham) qo'llanib ketardi.
+    Endi yangi stavka faqat o'zgartirilgan kundan boshlab hisoblanadi.
+    """
+    w = fb_get(f"workers/{id_code}")
+    if not w or not isinstance(w, dict):
+        return False
+    old_salary = int(w.get("salary", 0))
+    changes = _as_list(w.get("salary_changes"))
+    changes.append(
+        {"date": now_uz().strftime("%Y-%m-%d"), "old": old_salary, "new": int(new_salary)}
+    )
+    fb_patch(f"workers/{id_code}", {"salary": int(new_salary), "salary_changes": changes})
+    return True
+
+
+def _as_list(value):
+    """Firebase ba'zan ro'yxatni dict ko'rinishida qaytaradi — ikkalasini ham qo'llab-quvvatlaymiz."""
+    if not value:
+        return []
+    if isinstance(value, dict):
+        return [v for _, v in sorted(value.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0) if v]
+    if isinstance(value, list):
+        return [v for v in value if v]
+    return []
 
 
 def bind_worker_telegram(id_code, tg_user_id):
@@ -235,28 +311,42 @@ def get_workers_by_branch(branch):
 
 
 def delete_worker(id_code, allowed_branch=None):
+    """Xodimni ro'yxatdan olib tashlaydi, lekin ma'lumotlarini YO'Q QILMAYDI:
+    xodim va uning barcha yozuvlari avval `deleted_workers` / `deleted_reports` ga
+    zaxiralanadi (keyin kerak bo'lsa tiklash mumkin)."""
     w = fb_get(f"workers/{id_code}")
-    if not w:
+    if not w or not isinstance(w, dict):
         return False
     if allowed_branch and (w.get("branch") or "labzak") != allowed_branch:
         return False
-    fb_delete(f"workers/{id_code}")
+
+    deleted_at = now_uz().strftime("%Y-%m-%d %H:%M")
+    backup = dict(w)
+    backup["deleted_at"] = deleted_at
+    if fb_put(f"deleted_workers/{id_code}", backup) is None:
+        return False
+
     reports = fb_get("reports") or {}
     for key, r in reports.items():
         if isinstance(r, dict) and r.get("worker_id_code") == id_code:
-            fb_delete(f"reports/{key}")
+            r_backup = dict(r)
+            r_backup["deleted_at"] = deleted_at
+            if fb_put(f"deleted_reports/{key}", r_backup) is not None:
+                fb_delete(f"reports/{key}")
+
+    fb_delete(f"workers/{id_code}")
     return True
 
 
 def toggle_worker_pause(id_code):
     w = fb_get(f"workers/{id_code}")
-    if not w:
+    if not w or not isinstance(w, dict):
         return None
 
     name = w.get("name")
     is_paused = bool(w.get("is_paused", False))
     tg_user_id = w.get("tg_user_id")
-    pauses = w.get("pauses") or []
+    pauses = _as_list(w.get("pauses"))
     today_str = now_uz().strftime("%Y-%m-%d")
 
     if not is_paused:
@@ -281,7 +371,7 @@ def add_transaction(id_code, amount, t_type, note="", branch="labzak", custom_da
     else:
         date_str = now.strftime("%Y-%m-%d %H:%M")
 
-    fb_post(
+    saved = fb_post(
         "reports",
         {
             "worker_id_code": id_code,
@@ -293,14 +383,27 @@ def add_transaction(id_code, amount, t_type, note="", branch="labzak", custom_da
             "date": date_str,
         },
     )
+    if saved is None:
+        raise FirebaseError("Amaliyot saqlanmadi")
     return date_str
 
 
 def delete_transaction_by_key(r_key):
+    """Noto'g'ri yozuvni hisobdan olib tashlaydi, lekin nusxasini `deleted_reports` da saqlaydi."""
+    if not r_key or "/" in r_key:
+        return None
     r = fb_get(f"reports/{r_key}")
     if not r or not isinstance(r, dict):
         return None
-    fb_delete(f"reports/{r_key}")
+    if r.get("is_archived", False):
+        # Yopilgan (oyligi berilgan) davrdagi yozuvni o'chirish hisobni buzadi
+        return None
+    backup = dict(r)
+    backup["deleted_at"] = now_uz().strftime("%Y-%m-%d %H:%M")
+    if fb_put(f"deleted_reports/{r_key}", backup) is None:
+        return None
+    if not fb_delete(f"reports/{r_key}"):
+        return None
     return r
 
 
@@ -312,7 +415,28 @@ def tx_type_label(t_type):
     return "Avans"
 
 
-def calculate_continuous_earnings(start_date_str, pauses, base_salary, today_date):
+def salary_for_day(day, base_salary, salary_changes):
+    """Berilgan kun uchun amalda bo'lgan oylik stavka."""
+    changes = []
+    for c in salary_changes or []:
+        if isinstance(c, dict) and c.get("date"):
+            try:
+                changes.append((datetime.strptime(c["date"], "%Y-%m-%d").date(), int(c.get("old", 0)), int(c.get("new", 0))))
+            except Exception:
+                pass
+    if not changes:
+        return base_salary
+    changes.sort(key=lambda x: x[0])
+    rate = changes[0][1]
+    for c_date, _, new in changes:
+        if c_date <= day:
+            rate = new
+        else:
+            break
+    return rate
+
+
+def calculate_continuous_earnings(start_date_str, pauses, base_salary, today_date, salary_changes=None):
     if start_date_str:
         try:
             start_date = datetime.strptime(start_date_str, "%Y-%m-%d").date()
@@ -325,7 +449,7 @@ def calculate_continuous_earnings(start_date_str, pauses, base_salary, today_dat
         return 0, 0, 0
 
     pause_ranges = []
-    for p in pauses or []:
+    for p in _as_list(pauses):
         if isinstance(p, dict) and p.get("paused_at"):
             try:
                 p_date = datetime.strptime(p["paused_at"], "%Y-%m-%d").date()
@@ -350,14 +474,19 @@ def calculate_continuous_earnings(start_date_str, pauses, base_salary, today_dat
         else:
             worked_days += 1
             days_in_that_month = calendar.monthrange(cur.year, cur.month)[1]
-            earned_exact += base_salary / days_in_that_month
+            earned_exact += salary_for_day(cur, base_salary, salary_changes) / days_in_that_month
         cur += timedelta(days=1)
 
     return worked_days, paused_days, round(earned_exact)
 
 
-def get_worker_summary(id_code):
-    w = fb_get(f"workers/{id_code}")
+def get_worker_summary(id_code, w=None, all_reports=None):
+    """w va all_reports oldindan berilsa, Firebase'ga qayta so'rov yuborilmaydi
+    (ro'yxatlarda har bir xodim uchun butun bazani qayta yuklash sekinlashtirardi)."""
+    if not id_code:
+        return None
+    if w is None:
+        w = fb_get(f"workers/{id_code}")
     if not w or not isinstance(w, dict):
         return None
 
@@ -370,9 +499,11 @@ def get_worker_summary(id_code):
     is_paid_current = bool(w.get("is_paid_current", False))
     last_paid_amount = int(w.get("last_paid_amount", 0))
     tg_user_id = w.get("tg_user_id")
-    pauses = w.get("pauses") or []
+    pauses = _as_list(w.get("pauses"))
+    salary_changes = _as_list(w.get("salary_changes"))
 
-    all_reports = fb_get("reports") or {}
+    if all_reports is None:
+        all_reports = fb_get("reports") or {}
     transactions = []
     for key, r in all_reports.items():
         if (
@@ -395,7 +526,7 @@ def get_worker_summary(id_code):
     today_date = now.date()
 
     worked_days_cur, paused_days_cur, earned_salary_cur = calculate_continuous_earnings(
-        start_date_str, pauses, base_salary, today_date
+        start_date_str, pauses, base_salary, today_date, salary_changes
     )
     percent_cur = round((earned_salary_cur / base_salary) * 100, 1) if base_salary > 0 else 0
 
@@ -428,8 +559,23 @@ def get_worker_summary(id_code):
     }
 
 
+def get_branch_summaries(branch):
+    """Filialdagi barcha xodimlar hisobini bitta workers + bitta reports so'rovi bilan qaytaradi."""
+    workers = fb_get("workers") or {}
+    all_reports = fb_get("reports") or {}
+    result = []
+    for code, w in workers.items():
+        if not isinstance(w, dict) or (w.get("branch") or "labzak") != branch:
+            continue
+        s = get_worker_summary(code, w=w, all_reports=all_reports)
+        if s:
+            result.append(s)
+    return result
+
+
 def get_worker_full_database(id_code):
-    summary = get_worker_summary(id_code)
+    all_reports = fb_get("reports") or {}
+    summary = get_worker_summary(id_code, all_reports=all_reports)
     if not summary:
         return None
 
@@ -440,7 +586,6 @@ def get_worker_full_database(id_code):
             worker_archives.append(item)
     worker_archives.sort(key=lambda x: x.get("paid_date", ""), reverse=True)
 
-    all_reports = fb_get("reports") or {}
     open_txs = []
     archived_txs = []
     for key, r in all_reports.items():
@@ -474,16 +619,25 @@ def get_worker_full_database(id_code):
     }
 
 
-def archive_worker_salary(id_code, paid_now):
+def archive_worker_salary(id_code, paid_now, pay_full=False):
     summary = get_worker_summary(id_code)
     if not summary:
         return None
+    if summary["is_paid_current"]:
+        # Ikki marta bosilganda (yoki eski tugmadan) oylik ikki marta yopilmasin
+        return "already_paid"
+
+    if pay_full:
+        paid_now = max(0, summary["current_balance"])
+    paid_now = max(0, int(paid_now))
 
     next_carryover = summary["current_balance"] - paid_now
     now = now_uz()
     period = f"{now.year}-{now.month:02d}"
     today_str = now.strftime("%Y-%m-%d")
-    next_start_str = today_str
+    # Bugungi kun yopilgan davrga kirdi, shuning uchun yangi davr ertadan boshlanadi
+    # (avval bugungi kun ikki marta — eski va yangi davrda — hisoblanardi).
+    next_start_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
     now_str = now.strftime("%Y-%m-%d %H:%M")
 
     note_text = f"Oylik ({summary['worked_days_cur']} kun ishladi — {summary['start_date']} dan {today_str} gacha)"
@@ -536,18 +690,20 @@ def archive_worker_salary(id_code, paid_now):
 
 
 def reset_new_month_for_branch(branch):
+    """Faqat "oylik olgan" belgilarini tozalaydi.
+
+    Avval bu yerda start_date ham bugunga ko'chirilardi — natijada oylik berilgan
+    kundan yangi oy ochilgan kungacha ishlangan kunlar (yoki hali oylik olmagan
+    xodimlarning butun davri) yo'qolib ketardi. Ish davri oylik berilganda
+    allaqachon yangidan boshlanadi, shuning uchun bu yerda unga tegmaymiz."""
     today_str = now_uz().strftime("%Y-%m-%d")
     workers = get_workers_by_branch(branch)
-    for _, code, _, start_d, is_paused, _, _, _ in workers:
-        new_start = start_d if (start_d and start_d > today_str) else today_str
-        new_pauses = [{"paused_at": new_start, "resumed_at": None}] if is_paused else []
+    for _, code, _, _, _, _, _, _ in workers:
         fb_patch(
             f"workers/{code}",
             {
                 "is_paid_current": False,
                 "last_paid_amount": 0,
-                "start_date": new_start,
-                "pauses": new_pauses,
             },
         )
     return today_str, len(workers)
@@ -591,15 +747,12 @@ def build_full_backup_excel():
         c.font = h_font
 
     for br in ("labzak", "qoraqamish"):
-        for name, code, _, _, _, _, _, _ in get_workers_by_branch(br):
-            s = get_worker_summary(code)
-            if not s:
-                continue
+        for s in get_branch_summaries(br):
             ws.append(
                 [
                     BRANCH_LABELS[br],
                     s["name"],
-                    code,
+                    s["code"],
                     "Pauzada" if s["is_paused"] else "Ishlayapti",
                     s["start_date"],
                     s["worked_days_cur"],
@@ -628,6 +781,13 @@ async def notify_worker_raw(bot, tg_id, text):
     if tg_id:
         try:
             await bot.send_message(chat_id=tg_id, text=text, parse_mode="Markdown")
+        except BadRequest as e:
+            # Markdown xatosi bo'lsa ham xabar yetib borsin
+            logging.warning(f"Markdown xatosi, oddiy matn yuborilmoqda ({tg_id}): {e}")
+            try:
+                await bot.send_message(chat_id=tg_id, text=text.replace("**", "").replace("`", ""))
+            except Exception as e2:
+                logging.warning(f"Xodimga xabar yuborilmadi ({tg_id}): {e2}")
         except Exception as e:
             logging.warning(f"Xodimga xabar yuborilmadi ({tg_id}): {e}")
 
@@ -685,6 +845,29 @@ async def api_action(request):
     except Exception:
         return web.json_response({"ok": False, "error": "Noto'g'ri JSON"}, status=400, headers=CORS_HEADERS)
 
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "Noto'g'ri JSON"}, status=400, headers=CORS_HEADERS)
+
+    try:
+        return await _api_action_inner(request, body)
+    except (TypeError, ValueError):
+        return web.json_response({"ok": False, "error": "Ma'lumotlar noto'g'ri"}, status=400, headers=CORS_HEADERS)
+    except Exception as e:
+        logging.exception(f"API xatosi: {e}")
+        return web.json_response({"ok": False, "error": "Server xatosi"}, status=500, headers=CORS_HEADERS)
+
+
+def _valid_date_str(value):
+    if not value:
+        return None
+    try:
+        datetime.strptime(str(value), "%Y-%m-%d")
+        return str(value)
+    except Exception:
+        raise ValueError("Sana noto'g'ri")
+
+
+async def _api_action_inner(request, body):
     action = body.get("action")
     bot = request.app["bot"]
 
@@ -703,6 +886,8 @@ async def api_action(request):
         worker = get_worker_summary(code)
         if not worker or new_sal <= 0:
             return web.json_response({"ok": False, "error": "Xodim yoki summa topilmadi"}, status=400, headers=CORS_HEADERS)
+        if new_sal == worker["base_salary"]:
+            return web.json_response({"ok": True}, headers=CORS_HEADERS)
         update_worker_salary(code, new_sal)
         await notify_worker_raw(
             bot,
@@ -748,15 +933,15 @@ async def api_action(request):
         code = str(body.get("code", ""))
         amount = int(body.get("amount", 0))
         t_type = body.get("type", "avans")
-        note = str(body.get("note", "")).strip()
-        custom_date = body.get("date")
+        note = str(body.get("note", "")).strip()[:200]
+        custom_date = _valid_date_str(body.get("date"))
         worker = get_worker_summary(code)
         if not worker or amount <= 0 or t_type not in ("avans", "bonus", "jarima"):
             return web.json_response({"ok": False, "error": "Noto'g'ri ma'lumot"}, status=400, headers=CORS_HEADERS)
         saved_dt = add_transaction(code, amount, t_type, note, branch=worker["branch"], custom_date_str=custom_date)
-        updated = get_worker_summary(code)
+        updated = get_worker_summary(code) or worker
         label_uz = tx_type_label(t_type)
-        note_line = f"\n📝 Izoh: {note}" if note else ""
+        note_line = f"\n📝 Izoh: {md(note)}" if note else ""
         await notify_worker_raw(
             bot,
             updated["tg_user_id"],
@@ -788,8 +973,13 @@ async def api_action(request):
 
     if action == "payout":
         code = str(body.get("code", ""))
-        paid_now = int(body.get("paid_now", 0))
-        res = archive_worker_salary(code, paid_now=paid_now)
+        pay_full = bool(body.get("full", False))
+        paid_now = int(body.get("paid_now", 0) or 0)
+        if paid_now < 0:
+            return web.json_response({"ok": False, "error": "Summa manfiy bo'lishi mumkin emas"}, status=400, headers=CORS_HEADERS)
+        res = archive_worker_salary(code, paid_now=paid_now, pay_full=pay_full)
+        if res == "already_paid":
+            return web.json_response({"ok": False, "error": "Bu xodimga oylik allaqachon berilgan"}, status=409, headers=CORS_HEADERS)
         if not res:
             return web.json_response({"ok": False, "error": "Xodim topilmadi"}, status=404, headers=CORS_HEADERS)
         name, paid, next_carryover, tg_id, w_days = res
@@ -807,7 +997,7 @@ async def api_action(request):
             f"💵 Qo'lingizga berilgan summa: **{paid:,} so'm**\n"
             f"{extra_msg}",
         )
-        return web.json_response({"ok": True}, headers=CORS_HEADERS)
+        return web.json_response({"ok": True, "paid": paid, "next_carryover": next_carryover}, headers=CORS_HEADERS)
 
     if action == "start_new_month":
         branch = body.get("branch", "labzak")
@@ -821,54 +1011,60 @@ async def api_action(request):
 
 # --- HAR OYNING 1-SANASI 09:00 AVTOMATIK ESLATMA VA BACKUP ---
 async def monthly_reminder_loop(bot_app):
+    # Yuborilgan oy Firebase'da saqlanadi: Render qayta ishga tushsa ham eslatma
+    # ikki marta ketmaydi, server 09:00 da uxlab qolgan bo'lsa ham kun davomida yuboriladi.
     last_sent_month = None
     while True:
         try:
             now = now_uz()
             ym = f"{now.year}-{now.month:02d}"
-            if now.day == 1 and now.hour == 9 and last_sent_month != ym:
-                last_sent_month = ym
-                today_str = now.strftime("%Y-%m-%d")
-
-                lines = [
-                    f"🔔 **OYLIK TARQATISH ESLATMASI (`{today_str}`)**",
-                    f"Bugun oyning 1-sanasi! Ikkala filial bo'yicha joriy hisob-kitob:\n",
-                ]
-                for br in ("labzak", "qoraqamish"):
-                    workers = get_workers_by_branch(br)
-                    br_sum = 0
-                    lines.append(f"🏢 **{BRANCH_LABELS[br]} ({len(workers)} kishi):**")
-                    for name, code, _, _, _, _, _, _ in workers:
-                        s = get_worker_summary(code)
-                        if not s:
-                            continue
-                        bal = s["current_balance"]
-                        if bal > 0:
-                            br_sum += bal
-                        lines.append(
-                            f"  • {name}: {s['worked_days_cur']} kun | Qoldiq: **{bal:,} so'm**"
-                        )
-                    lines.append(f"  👉 Jami beriladigan: **{br_sum:,} so'm**\n")
-
-                msg_text = "\n".join(lines)
-                for admin_id in MONTHLY_REPORT_RECIPIENTS:
-                    try:
-                        await bot_app.bot.send_message(
-                            chat_id=admin_id, text=msg_text, parse_mode="Markdown"
-                        )
-                        backup_bio = build_full_backup_excel()
-                        await bot_app.bot.send_document(
-                            chat_id=admin_id,
-                            document=backup_bio,
-                            filename=f"Oylik_Zaxira_{today_str}.xlsx",
-                            caption="📊 Har oyning 1-sanasi avtomatik Excel zaxira hisoboti.",
-                        )
-                    except Exception as e:
-                        logging.error(f"Oylik eslatma yuborilmadi ({admin_id}): {e}")
+            if now.day == 1 and now.hour >= 9 and last_sent_month != ym:
+                stored = fb_get("meta/last_monthly_reminder")
+                if stored == ym:
+                    last_sent_month = ym
+                else:
+                    last_sent_month = ym
+                    fb_put("meta/last_monthly_reminder", ym)
+                    await send_monthly_report(bot_app.bot, now)
         except Exception as e:
             logging.error(f"Monthly reminder loop xatosi: {e}")
 
         await asyncio.sleep(60)
+
+
+async def send_monthly_report(bot, now):
+    today_str = now.strftime("%Y-%m-%d")
+    lines = [
+        f"🔔 **OYLIK TARQATISH ESLATMASI (`{today_str}`)**",
+        "Bugun oyning 1-sanasi! Ikkala filial bo'yicha joriy hisob-kitob:\n",
+    ]
+    for br in ("labzak", "qoraqamish"):
+        summaries = get_branch_summaries(br)
+        br_sum = 0
+        lines.append(f"🏢 **{BRANCH_LABELS[br]} ({len(summaries)} kishi):**")
+        for s in summaries:
+            bal = s["current_balance"]
+            if bal > 0:
+                br_sum += bal
+            lines.append(
+                f"  • {md(s['name'])}: {s['worked_days_cur']} kun | Qoldiq: **{bal:,} so'm**"
+            )
+        lines.append(f"  👉 Jami beriladigan: **{br_sum:,} so'm**\n")
+
+    msg_text = "\n".join(lines)
+    for admin_id in MONTHLY_REPORT_RECIPIENTS:
+        try:
+            for part in split_long_message(msg_text):
+                await bot.send_message(chat_id=admin_id, text=part, parse_mode="Markdown")
+            backup_bio = build_full_backup_excel()
+            await bot.send_document(
+                chat_id=admin_id,
+                document=backup_bio,
+                filename=f"Oylik_Zaxira_{today_str}.xlsx",
+                caption="📊 Har oyning 1-sanasi avtomatik Excel zaxira hisoboti.",
+            )
+        except Exception as e:
+            logging.error(f"Oylik eslatma yuborilmadi ({admin_id}): {e}")
 
 
 # --- TELEGRAM BOT HANDLERLARI ---
@@ -1023,11 +1219,15 @@ async def handle_delete_tx_callback(update: Update, context: ContextTypes.DEFAUL
     query = update.callback_query
     user_id = query.from_user.id
     if user_id not in ALL_ADMIN_IDS:
+        await query.answer()
         return
-    await query.answer()
 
     branch = get_user_branch(user_id, context)
     data = query.data
+
+    # Callback'ga faqat bir marta javob berish mumkin (ikkinchisi xato beradi)
+    if not data.startswith("deltx_worker_"):
+        await query.answer()
 
     if data == "deltx_list":
         kb, cnt = build_delete_tx_keyboard(branch)
@@ -1051,6 +1251,7 @@ async def handle_delete_tx_callback(update: Update, context: ContextTypes.DEFAUL
         if cnt == 0:
             await query.answer("Bu xodimda yopilmagan yozuv yo'q!", show_alert=True)
             return
+        await query.answer()
         await query.edit_message_text(
             "🗑 **O'chirmoqchi bo'lgan yozuvni tanlang:**",
             parse_mode="Markdown",
@@ -1061,12 +1262,15 @@ async def handle_delete_tx_callback(update: Update, context: ContextTypes.DEFAUL
     if data.startswith("deltx_ask_"):
         r_key = data.replace("deltx_ask_", "")
         r = fb_get(f"reports/{r_key}")
-        if not r:
+        if not r or not isinstance(r, dict):
             await query.edit_message_text("❌ Ushbu yozuv allaqachon o'chirilgan.")
+            return
+        if r.get("is_archived", False):
+            await query.edit_message_text("❌ Bu yozuv yopilgan oylikka tegishli, uni o'chirib bo'lmaydi.")
             return
         w = fb_get(f"workers/{r.get('worker_id_code')}") or {}
         t_lbl = tx_type_label(r.get("type", "avans"))
-        note_s = f"\n📝 Izoh: {r.get('note')}" if r.get("note") else ""
+        note_s = f"\n📝 Izoh: {md(r.get('note'))}" if r.get("note") else ""
         kb = InlineKeyboardMarkup(
             [
                 [
@@ -1077,7 +1281,7 @@ async def handle_delete_tx_callback(update: Update, context: ContextTypes.DEFAUL
         )
         await query.edit_message_text(
             f"⚠️ **Haqiqatan ham ushbu yozuvni o'chirasizmi?**\n\n"
-            f"👤 Xodim: **{w.get('name', 'Nomsiz')}**\n"
+            f"👤 Xodim: **{md(w.get('name', 'Nomsiz'))}**\n"
             f"📌 Turi: **{t_lbl}**\n"
             f"💵 Summa: **{int(r.get('amount', 0)):,} so'm**\n"
             f"📅 Sana: `{r.get('date', '')}`{note_s}",
@@ -1108,11 +1312,14 @@ async def handle_delete_tx_callback(update: Update, context: ContextTypes.DEFAUL
                 f"💰 Yangilangan sof qoldiq: **{updated_s['current_balance']:,} so'm**",
             )
 
+        new_bal_line = (
+            f"\n💰 Yangi qoldiq: **{updated_s['current_balance']:,} so'm**" if updated_s else ""
+        )
         await query.edit_message_text(
-            f"✅ **O'chirildi!**\n"
-            f"👤 Xodim: **{updated_s['name'] if updated_s else w_code}**\n"
-            f"🗑 O'chirilgan {t_lbl}: **{amount:,} so'm**\n"
-            f"💰 Yangi qoldiq: **{updated_s['current_balance']:,} so'm**",
+            f"✅ **O'chirildi!** _(nusxasi zaxirada saqlandi)_\n"
+            f"👤 Xodim: **{md(updated_s['name']) if updated_s else w_code}**\n"
+            f"🗑 O'chirilgan {t_lbl}: **{amount:,} so'm**"
+            f"{new_bal_line}",
             parse_mode="Markdown",
         )
 
@@ -1165,7 +1372,7 @@ def format_worker_db_message(db_data):
     tg_status = f"Ulangan (`{s['tg_user_id']}`)" if s["tg_user_id"] else "Ulanmagan"
 
     msg = (
-        f"🗄 **MA'LUMOTLAR BAZASI — {s['name']}**\n"
+        f"🗄 **MA'LUMOTLAR BAZASI — {md(s['name'])}**\n"
         f"🏢 Filial: **{BRANCH_LABELS[s['branch']]}** | 🔑 ID: `{s['code']}`\n"
         f"🔔 Telegram: {tg_status}\n"
         f"📌 Holati: {holat} | 💰 Stavka: **{s['base_salary']:,} so'm**\n"
@@ -1206,7 +1413,7 @@ def format_worker_db_message(db_data):
     else:
         for tx in open_txs[:15]:
             t_lbl = tx_type_label(tx["type"])
-            note_s = f" ({tx['note']})" if tx["note"] else ""
+            note_s = f" ({md(tx['note'])})" if tx["note"] else ""
             msg += f"  • `{tx['date']}` — {t_lbl}: **{tx['amount']:,} so'm**{note_s}\n"
         msg += "\n"
 
@@ -1218,7 +1425,7 @@ def format_worker_db_message(db_data):
         for idx, arc in enumerate(archives[:10], 1):
             p_month = arc.get("period_month") or arc.get("paid_date", "")[:7]
             w_days = arc.get("worked_days")
-            days_txt = f"{w_days} kun ishlagan" if w_days is not None else arc.get("note", "")
+            days_txt = f"{w_days} kun ishlagan" if w_days is not None else md(arc.get("note", ""))
             msg += (
                 f"\n**{idx}) {p_month} oyi** ({days_txt})\n"
                 f"   • Oylik olgan sana: `{arc.get('paid_date', '')}`\n"
@@ -1235,7 +1442,7 @@ def format_worker_db_message(db_data):
         msg += "\n📜 **Avvalgi oylardagi avans/jarima/bonuslar:**\n"
         for tx in archived_txs[:12]:
             t_lbl = tx_type_label(tx["type"])
-            note_s = f" ({tx['note']})" if tx["note"] else ""
+            note_s = f" ({md(tx['note'])})" if tx["note"] else ""
             msg += f"  • `{tx['date']}` — {t_lbl}: {tx['amount']:,} so'm{note_s}\n"
 
     return msg
@@ -1245,10 +1452,34 @@ async def handle_database_callback(update: Update, context: ContextTypes.DEFAULT
     query = update.callback_query
     user_id = query.from_user.id
     if user_id not in ALL_ADMIN_IDS:
+        await query.answer()
         return
-    await query.answer()
 
     branch = get_user_branch(user_id, context)
+
+    if query.data.startswith("db_unbind_"):
+        code = query.data.replace("db_unbind_", "")
+        w_name = unbind_worker_telegram(code)
+        if w_name:
+            await query.answer(f"🔓 {w_name} ning Telegram ulanishi uzildi!", show_alert=True)
+        else:
+            await query.answer("Xodim topilmadi", show_alert=True)
+        db_data = get_worker_full_database(code)
+        if db_data:
+            msg = truncate_message(format_worker_db_message(db_data))
+            kb_rows = [
+                [
+                    InlineKeyboardButton(
+                        "📥 Xodim tarixini Excel (.xlsx) yuklash",
+                        callback_data=f"db_excel_{code}",
+                    )
+                ],
+                [InlineKeyboardButton("🔙 Xodimlar ro'yxatiga qaytish", callback_data="db_back")],
+            ]
+            await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb_rows))
+        return
+
+    await query.answer()
 
     if query.data == "db_back":
         workers = get_workers_by_branch(branch)
@@ -1261,32 +1492,15 @@ async def handle_database_callback(update: Update, context: ContextTypes.DEFAULT
             ]
             for name, code, _, _, _, _, _, _ in workers
         ]
+        if not buttons:
+            await query.edit_message_text(f"🗄 {BRANCH_LABELS[branch]} bazasida ishchilar yo'q.")
+            return
         await query.edit_message_text(
             f"🗄 **MA'LUMOTLAR BAZASI ({BRANCH_LABELS[branch]})**\n"
             f"Batafsil tarixini ko'rish uchun xodimni tanlang:",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(buttons),
         )
-        return
-
-    if query.data.startswith("db_unbind_"):
-        code = query.data.replace("db_unbind_", "")
-        w_name = unbind_worker_telegram(code)
-        if w_name:
-            await query.answer(f"🔓 {w_name} ning Telegram ulanishi uzildi!", show_alert=True)
-        db_data = get_worker_full_database(code)
-        if db_data:
-            msg = format_worker_db_message(db_data)
-            kb_rows = [
-                [
-                    InlineKeyboardButton(
-                        "📥 Xodim tarixini Excel (.xlsx) yuklash",
-                        callback_data=f"db_excel_{code}",
-                    )
-                ],
-                [InlineKeyboardButton("🔙 Xodimlar ro'yxatiga qaytish", callback_data="db_back")],
-            ]
-            await query.edit_message_text(msg[:4000], parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb_rows))
         return
 
     if query.data.startswith("db_excel_"):
@@ -1383,11 +1597,11 @@ async def handle_database_callback(update: Update, context: ContextTypes.DEFAULT
         bio = io.BytesIO()
         wb.save(bio)
         bio.seek(0)
-        safe_name = s["name"].replace(" ", "_")
+        safe_name = "".join(ch if ch.isalnum() else "_" for ch in s["name"]) or s["code"]
         await query.message.reply_document(
             document=bio,
             filename=f"Baza_{safe_name}_{now_uz().strftime('%Y-%m-%d')}.xlsx",
-            caption=f"🗄 **{s['name']}** — to'liq ma'lumotlar bazasi (barcha oylar va amaliyotlar tarixi).",
+            caption=f"🗄 **{md(s['name'])}** — to'liq ma'lumotlar bazasi (barcha oylar va amaliyotlar tarixi).",
             parse_mode="Markdown",
         )
         return
@@ -1399,9 +1613,7 @@ async def handle_database_callback(update: Update, context: ContextTypes.DEFAULT
             await query.edit_message_text("❌ Xodim ma'lumotlari topilmadi.")
             return
 
-        msg = format_worker_db_message(db_data)
-        if len(msg) > 4000:
-            msg = msg[:3950] + "\n..."
+        msg = truncate_message(format_worker_db_message(db_data))
 
         kb_rows = []
         if db_data["summary"]["tg_user_id"]:
@@ -1441,6 +1653,10 @@ async def check_worker_stats(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     # Brute-force tekshiruvi
     rec = WORKER_LOGIN_ATTEMPTS.get(user_tg_id)
+    if rec and rec.get("blocked_until", 0) and rec["blocked_until"] <= now_ts:
+        # Blok muddati tugadi — hisoblagichni yangidan boshlaymiz
+        WORKER_LOGIN_ATTEMPTS.pop(user_tg_id, None)
+        rec = None
     if rec and rec.get("blocked_until", 0) > now_ts:
         rem_min = int((rec["blocked_until"] - now_ts) // 60) + 1
         await update.message.reply_text(
@@ -1503,7 +1719,7 @@ async def check_worker_stats(update: Update, context: ContextTypes.DEFAULT_TYPE)
     carry_line = format_carryover_line(data["carryover_balance"])
 
     msg += (
-        f"👤 **Xodim:** {data['name']} (🏢 {BRANCH_LABELS[data['branch']]})\n"
+        f"👤 **Xodim:** {md(data['name'])} (🏢 {BRANCH_LABELS.get(data['branch'], data['branch'])})\n"
         f"📌 **Holati:** {holat_badge}\n"
         f"📅 **Ish boshlagan sana:** `{data['start_date']}`\n"
         f"💰 **1 oylik stavka (100%):** {data['base_salary']:,} so'm\n"
@@ -1521,13 +1737,11 @@ async def check_worker_stats(update: Update, context: ContextTypes.DEFAULT_TYPE)
         msg += "Hozircha yozuv yo'q."
     else:
         for amount, t_type, note, date, _ in data["transactions"][:15]:
-            note_str = f" ({note})" if note else ""
+            note_str = f" ({md(note)})" if note else ""
             label = tx_type_label(t_type).upper()
             msg += f"• {date[:16]} | {label}: {amount:,} so'm{note_str}\n"
 
-    await update.message.reply_text(
-        msg, parse_mode="Markdown", reply_markup=WORKER_MENU
-    )
+    await reply_long(update.message, msg, parse_mode="Markdown", reply_markup=WORKER_MENU)
     return WORKER_CHECK_ID
 
 
@@ -1574,9 +1788,12 @@ async def edit_salary_selected(
 
     code = query.data.replace("editsal_", "")
     worker = get_worker_summary(code)
+    if not worker:
+        await query.edit_message_text("❌ Xodim topilmadi (o'chirilgan bo'lishi mumkin).")
+        return ConversationHandler.END
     context.user_data["edit_sal_code"] = code
     await query.edit_message_text(
-        f"👤 Tanlandi: **{worker['name']}**\n"
+        f"👤 Tanlandi: **{md(worker['name'])}**\n"
         f"💰 Hozirgi stavkasi: {worker['base_salary']:,} so'm\n\n"
         f"Yangi 1 oylik (100%) maosh miqdorini faqat raqamda kiriting:",
         parse_mode="Markdown",
@@ -1593,8 +1810,17 @@ async def finish_edit_salary(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return EDIT_SAL_AMOUNT
 
     new_sal = int(text)
+    if new_sal <= 0:
+        await update.message.reply_text("Stavka 0 dan katta bo'lishi kerak:")
+        return EDIT_SAL_AMOUNT
     code = context.user_data.get("edit_sal_code")
     worker = get_worker_summary(code)
+    if not worker:
+        await update.message.reply_text(
+            "❌ Avval ro'yxatdan xodimni tanlang.", reply_markup=get_admin_menu(branch)
+        )
+        return ConversationHandler.END
+    context.user_data.pop("edit_sal_code", None)
     update_worker_salary(code, new_sal)
 
     await notify_worker(
@@ -1604,7 +1830,8 @@ async def finish_edit_salary(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
 
     await update.message.reply_text(
-        f"✅ **{worker['name']}** ning yangi oylik stavkasi **{new_sal:,} so'm** etib saqlandi!",
+        f"✅ **{md(worker['name'])}** ning yangi oylik stavkasi **{new_sal:,} so'm** etib saqlandi!\n"
+        f"_(Yangi stavka bugundan boshlab hisoblanadi, o'tgan kunlar eski stavkada qoladi)_",
         parse_mode="Markdown",
         reply_markup=get_admin_menu(branch),
     )
@@ -1647,19 +1874,22 @@ async def pause_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return ConversationHandler.END
 
-    active_list = [w[0] for w in workers if not w[4]]
-    paused_list = [w[0] for w in workers if w[4]]
-
-    msg = (
-        f"⏸ **PAUZA BOSHQARUVI ({BRANCH_LABELS[branch]})**\n\n"
-        f"🟢 **Ishlayotganlar ({len(active_list)}):** {', '.join(active_list) if active_list else 'Yo`q'}\n"
-        f"⏸ **Pauzadagilar ({len(paused_list)}):** {', '.join(paused_list) if paused_list else 'Yo`q'}\n\n"
-        f"Holatini o'zgartirish uchun ishchining ustiga bosing:"
-    )
     await update.message.reply_text(
-        msg, parse_mode="Markdown", reply_markup=build_pause_keyboard(branch)
+        build_pause_text(branch, workers), parse_mode="Markdown", reply_markup=build_pause_keyboard(branch)
     )
     return ConversationHandler.END
+
+
+def build_pause_text(branch, workers):
+    # Avval "Yo`q" ichidagi ` belgisi Markdown'ni buzib, menyu ochilmay qolardi
+    active_list = [md(w[0]) for w in workers if not w[4]]
+    paused_list = [md(w[0]) for w in workers if w[4]]
+    return truncate_message(
+        f"⏸ **PAUZA BOSHQARUVI ({BRANCH_LABELS[branch]})**\n\n"
+        f"🟢 **Ishlayotganlar ({len(active_list)}):** {', '.join(active_list) if active_list else 'yo‘q'}\n"
+        f"⏸ **Pauzadagilar ({len(paused_list)}):** {', '.join(paused_list) if paused_list else 'yo‘q'}\n\n"
+        f"Holatini o'zgartirish uchun ishchining ustiga bosing:"
+    )
 
 
 async def handle_pause_callback(
@@ -1668,10 +1898,11 @@ async def handle_pause_callback(
     query = update.callback_query
     user_id = query.from_user.id
     if user_id not in ALL_ADMIN_IDS:
+        await query.answer()
         return
-    await query.answer()
 
     if query.data == "pause_close":
+        await query.answer()
         await query.edit_message_text("✅ Pauza boshqaruvi oynasi yopildi.")
         return
 
@@ -1679,7 +1910,9 @@ async def handle_pause_callback(
     if query.data.startswith("toggle_pause_"):
         code = query.data.replace("toggle_pause_", "")
         res = toggle_worker_pause(code)
-        if res:
+        if not res:
+            await query.answer("Xodim topilmadi", show_alert=True)
+        else:
             name, new_state, t_date, tg_id = res
             if new_state == "paused":
                 await query.answer(
@@ -1701,16 +1934,8 @@ async def handle_pause_callback(
                 )
 
         workers = get_workers_by_branch(branch)
-        active_list = [w[0] for w in workers if not w[4]]
-        paused_list = [w[0] for w in workers if w[4]]
-        msg = (
-            f"⏸ **PAUZA BOSHQARUVI ({BRANCH_LABELS[branch]})**\n\n"
-            f"🟢 **Ishlayotganlar ({len(active_list)}):** {', '.join(active_list) if active_list else 'Yo`q'}\n"
-            f"⏸ **Pauzadagilar ({len(paused_list)}):** {', '.join(paused_list) if paused_list else 'Yo`q'}\n\n"
-            f"Holatini o'zgartirish uchun ishchining ustiga bosing:"
-        )
         await query.edit_message_text(
-            msg, parse_mode="Markdown", reply_markup=build_pause_keyboard(branch)
+            build_pause_text(branch, workers), parse_mode="Markdown", reply_markup=build_pause_keyboard(branch)
         )
 
 
@@ -1727,7 +1952,11 @@ async def start_add_worker(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def get_worker_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["new_name"] = update.message.text.strip()
+    name = update.message.text.strip()[:60]
+    if not name:
+        await update.message.reply_text("Ism-familiyani kiriting:")
+        return ADD_NAME
+    context.user_data["new_name"] = name
     await update.message.reply_text(
         "Ushbu ishchining 1 oylik (100%) maoshini faqat raqamda kiriting (masalan: 3000000):"
     )
@@ -1742,14 +1971,28 @@ async def get_worker_salary(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Faqat raqam kiriting:")
         return ADD_SALARY
 
-    name = context.user_data["new_name"]
+    name = context.user_data.get("new_name")
     salary = int(text)
-    id_code, start_d = add_worker(name, salary, branch=branch)
+    if not name:
+        await update.message.reply_text("❌ Qaytadan boshlang.", reply_markup=get_admin_menu(branch))
+        return ConversationHandler.END
+    if salary <= 0:
+        await update.message.reply_text("Oylik 0 dan katta bo'lishi kerak:")
+        return ADD_SALARY
+    try:
+        id_code, start_d = add_worker(name, salary, branch=branch)
+    except FirebaseError:
+        await update.message.reply_text(
+            "❌ Bazaga ulanib bo'lmadi, ishchi qo'shilmadi. Birozdan keyin qayta urinib ko'ring.",
+            reply_markup=get_admin_menu(branch),
+        )
+        return ConversationHandler.END
+    context.user_data.pop("new_name", None)
 
     await update.message.reply_text(
         f"✅ **Ishchi qo'shildi!**\n\n"
         f"🏢 Filial: **{BRANCH_LABELS[branch]}**\n"
-        f"👤 Ismi: {name}\n"
+        f"👤 Ismi: {md(name)}\n"
         f"📅 Ish boshlagan sana: `{start_d}`\n"
         f"💰 100% Oyligi: {salary:,} so'm\n"
         f"🔑 ID kodi: `{id_code}`",
@@ -1775,9 +2018,13 @@ async def finish_del_worker(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     branch = get_user_branch(user_id, context)
     code = update.message.text.strip()
+    if not code.isdigit() or len(code) != 7:
+        await update.message.reply_text("❌ 7 xonali raqamli ID kiriting:")
+        return DEL_ID
     if delete_worker(code, allowed_branch=branch):
         await update.message.reply_text(
-            f"🗑 ID `{code}` egasi o'chirildi.",
+            f"🗑 ID `{code}` egasi ro'yxatdan o'chirildi.\n"
+            f"_(Uning barcha ma'lumotlari zaxirada saqlandi, kerak bo'lsa tiklash mumkin.)_",
             parse_mode="Markdown",
             reply_markup=get_admin_menu(branch),
         )
@@ -1837,6 +2084,9 @@ async def tr_worker_selected(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     code = query.data.replace("tr_sel_", "")
     worker = get_worker_summary(code)
+    if not worker:
+        await query.edit_message_text("❌ Xodim topilmadi (o'chirilgan bo'lishi mumkin).")
+        return ConversationHandler.END
     context.user_data["trans_id"] = code
     context.user_data["trans_name"] = worker["name"]
     context.user_data["trans_branch"] = worker["branch"]
@@ -1845,7 +2095,7 @@ async def tr_worker_selected(update: Update, context: ContextTypes.DEFAULT_TYPE)
         [["Avans (Xarajat)", "Bonus"], ["⚠️ Jarima (Ushlab qolish)"]], resize_keyboard=True
     )
     await query.edit_message_text(
-        f"👤 Tanlandi: **{worker['name']}** ({BRANCH_LABELS[worker['branch']]})",
+        f"👤 Tanlandi: **{md(worker['name'])}** ({BRANCH_LABELS[worker['branch']]})",
         parse_mode="Markdown",
     )
     await query.message.reply_text("Amaliyot turini tanlang:", reply_markup=kb)
@@ -1853,6 +2103,9 @@ async def tr_worker_selected(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def get_trans_type(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.user_data.get("trans_id"):
+        await update.message.reply_text("Avval yuqoridagi ro'yxatdan xodimni tanlang:")
+        return TRANS_TYPE
     raw = update.message.text.strip().lower()
     if "avans" in raw:
         t_type = "avans"
@@ -1871,8 +2124,8 @@ async def get_trans_type(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def get_trans_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip().replace(" ", "")
-    if not text.isdigit():
-        await update.message.reply_text("Faqat raqam kiriting:")
+    if not text.isdigit() or int(text) <= 0:
+        await update.message.reply_text("Faqat 0 dan katta raqam kiriting:")
         return TRANS_AMOUNT
 
     context.user_data["trans_amount"] = int(text)
@@ -1917,22 +2170,34 @@ async def get_trans_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def finish_transaction(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     branch = get_user_branch(user_id, context)
-    note = update.message.text.strip()
+    note = update.message.text.strip()[:200]
     if note == "-":
         note = ""
 
-    code = context.user_data["trans_id"]
+    code = context.user_data.get("trans_id")
+    if not code or "trans_amount" not in context.user_data or "trans_type" not in context.user_data:
+        await update.message.reply_text("❌ Qaytadan boshlang.", reply_markup=get_admin_menu(branch))
+        return ConversationHandler.END
     name = context.user_data["trans_name"]
     w_branch = context.user_data.get("trans_branch", branch)
     t_type = context.user_data["trans_type"]
     amount = context.user_data["trans_amount"]
     custom_date = context.user_data.get("trans_date")
 
-    saved_dt = add_transaction(code, amount, t_type, note, branch=w_branch, custom_date_str=custom_date)
-    updated_summary = get_worker_summary(code)
+    try:
+        saved_dt = add_transaction(code, amount, t_type, note, branch=w_branch, custom_date_str=custom_date)
+    except FirebaseError:
+        await update.message.reply_text(
+            "❌ Bazaga ulanib bo'lmadi, amaliyot SAQLANMADI. Qayta urinib ko'ring.",
+            reply_markup=get_admin_menu(branch),
+        )
+        return ConversationHandler.END
+    for k in ("trans_id", "trans_name", "trans_branch", "trans_type", "trans_amount", "trans_date"):
+        context.user_data.pop(k, None)
+    updated_summary = get_worker_summary(code) or {"tg_user_id": None, "current_balance": 0}
 
     label_uz = tx_type_label(t_type)
-    note_line = f"\n📝 Izoh: {note}" if note else ""
+    note_line = f"\n📝 Izoh: {md(note)}" if note else ""
 
     await notify_worker(
         context,
@@ -1947,7 +2212,7 @@ async def finish_transaction(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     await update.message.reply_text(
         f"✅ **Saqlandi va xodimga xabar yuborildi!**\n"
-        f"👤 {name} (`{code}`)\n📌 {label_uz}: {amount:,} so'm\n📅 Sana: `{saved_dt}`{note_line}",
+        f"👤 {md(name)} (`{code}`)\n📌 {label_uz}: {amount:,} so'm\n📅 Sana: `{saved_dt}`{note_line}",
         parse_mode="Markdown",
         reply_markup=get_admin_menu(branch),
     )
@@ -1962,17 +2227,17 @@ async def distribute_salary_menu(
     if user_id not in ALL_ADMIN_IDS:
         return ConversationHandler.END
     branch = get_user_branch(user_id, context)
-    workers = get_workers_by_branch(branch)
-    if not workers:
+    summaries = get_branch_summaries(branch)
+    if not summaries:
         await update.message.reply_text(
             f"{BRANCH_LABELS[branch]} filialida ishchilar yo'q.",
             reply_markup=get_admin_menu(branch),
         )
         return ConversationHandler.END
 
-    total_spent = sum(w[7] for w in workers if w[6])
-    unpaid_workers = [w for w in workers if not w[6]]
-    if not unpaid_workers:
+    total_spent = sum(s["last_paid_amount"] for s in summaries if s["is_paid_current"])
+    unpaid = [s for s in summaries if not s["is_paid_current"]]
+    if not unpaid:
         kb = InlineKeyboardMarkup(
             [
                 [
@@ -1984,7 +2249,7 @@ async def distribute_salary_menu(
             ]
         )
         await update.message.reply_text(
-            f"🎉 **{BRANCH_LABELS[branch]} filialida barcha {len(workers)} ta xodimga oylik tarqatildi!**\n"
+            f"🎉 **{BRANCH_LABELS[branch]} filialida barcha {len(summaries)} ta xodimga oylik tarqatildi!**\n"
             f"💰 Oylikda jami ketgan pul: **{total_spent:,} so'm**\n\n"
             f"Keyingi oy hisob-kitobini ochish uchun quyidagi tugmani bosing:",
             parse_mode="Markdown",
@@ -1997,12 +2262,11 @@ async def distribute_salary_menu(
     msg = (
         f"📊 **OYLIK TARQATISH ({BRANCH_LABELS[branch]})**\n"
         f"📅 **Oylik olgach kunlar 0 dan boshlanadi** (`{today_str}` gacha)\n"
-        f"👥 Oylik olmaganlar: **{len(unpaid_workers)}/{len(workers)} kishi**\n\n"
+        f"👥 Oylik olmaganlar: **{len(unpaid)}/{len(summaries)} kishi**\n\n"
     )
     total_payout = 0
 
-    for idx, (name, code, salary, _, _, _, _, _) in enumerate(unpaid_workers, 1):
-        s = get_worker_summary(code)
+    for idx, s in enumerate(unpaid, 1):
         bal = s["current_balance"]
         if bal > 0:
             total_payout += bal
@@ -2021,7 +2285,7 @@ async def distribute_salary_menu(
             else f"⚠️ Qarzi bor: -{abs(bal):,} so'm"
         )
         msg += (
-            f"{idx}. 👤 **{name}** (`{code}`) — _Har oyning 1-sanasida oylik berish_\n"
+            f"{idx}. 👤 **{md(s['name'])}** (`{s['code']}`)\n"
             f"   Ishladi: {s['worked_days_cur']} kun ({s['start_date']} dan) • Pauza: {s['paused_days_cur']} kun\n"
             f"   Yig'ildi: {s['earned_salary_cur']:,} | Bonus: {s['total_bonus']:,} | Olgan: {s['total_taken']:,}{pen_str}{carry_str}\n"
             f"   👉 {holat}\n\n"
@@ -2042,17 +2306,18 @@ async def distribute_salary_menu(
             ]
         ]
     )
-    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=kb)
+    await reply_long(update.message, msg, parse_mode="Markdown", reply_markup=kb)
     return ConversationHandler.END
 
 
 def build_payout_workers_keyboard(branch):
-    workers = get_workers_by_branch(branch)
-    unpaid = [w for w in workers if not w[6]]
+    summaries = get_branch_summaries(branch)
+    unpaid = [s for s in summaries if not s["is_paid_current"]]
     buttons = []
-    for idx, (name, code, _, _, _, _, _, _) in enumerate(unpaid, 1):
-        s = get_worker_summary(code)
+    for idx, s in enumerate(unpaid, 1):
         bal = s["current_balance"]
+        name = s["name"]
+        code = s["code"]
         row = []
         if bal > 0:
             row.append(
@@ -2071,7 +2336,8 @@ def build_payout_workers_keyboard(branch):
     buttons.append(
         [InlineKeyboardButton("🔙 Yopish", callback_data="cancel_payout")]
     )
-    return InlineKeyboardMarkup(buttons), len(unpaid), len(workers)
+    total_spent = sum(s["last_paid_amount"] for s in summaries if s["is_paid_current"])
+    return InlineKeyboardMarkup(buttons), len(unpaid), len(summaries), total_spent
 
 
 async def send_payout_notification(context, name, paid_now, next_carryover, tg_id, worked_days):
@@ -2092,35 +2358,44 @@ async def send_payout_notification(context, name, paid_now, next_carryover, tg_i
     )
 
 
+def _all_paid_keyboard():
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🔄 Yangi oyni boshlash", callback_data="start_new_month")]]
+    )
+
+
 async def handle_payout_callbacks(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ):
     query = update.callback_query
     user_id = query.from_user.id
     if user_id not in ALL_ADMIN_IDS:
+        await query.answer()
         return ConversationHandler.END
 
     branch = get_user_branch(user_id, context)
-    await query.answer()
     data = query.data
 
     if data == "cancel_payout":
+        await query.answer()
         await query.edit_message_text("❌ Oylik tarqatish oynasi yopildi.")
         return ConversationHandler.END
 
     if data == "start_new_month":
+        await query.answer()
         today_str, total_cnt = reset_new_month_for_branch(branch)
         await query.edit_message_text(
             f"🔄 **{BRANCH_LABELS[branch]} filiali uchun YANGI OY ochildi!**\n"
             f"📅 Sana: `{today_str}`\n"
             f"👥 Faollashtirilgan xodimlar: **{total_cnt} ta**\n\n"
-            f"_(Barcha jamg'arma va qarz qoldiqlari saqlanib qoldi)._",
+            f"_(Barcha jamg'arma, qarz qoldiqlari va ishlangan kunlar saqlanib qoldi)._",
             parse_mode="Markdown",
         )
         return ConversationHandler.END
 
     if data == "confirm_payout":
-        kb, rem_cnt, tot_cnt = build_payout_workers_keyboard(branch)
+        await query.answer()
+        kb, rem_cnt, tot_cnt, _ = build_payout_workers_keyboard(branch)
         await query.edit_message_text(
             f"💸 **Oylik tarqatish ({BRANCH_LABELS[branch]}):**\n"
             f"🔄 _Oylik olgan bola ro'yxatdan chiqadi va kunlari 0 dan boshlanadi_ (Qoldi: **{rem_cnt}/{tot_cnt}**):",
@@ -2131,10 +2406,13 @@ async def handle_payout_callbacks(
 
     if data.startswith("pay_full_"):
         code = data.replace("pay_full_", "")
-        s = get_worker_summary(code)
-        amount_to_pay = max(0, s["current_balance"])
-        res = archive_worker_salary(code, paid_now=amount_to_pay)
-        if res:
+        # To'liq summa server tomonida, aynan shu daqiqadagi balansdan hisoblanadi
+        res = archive_worker_salary(code, paid_now=0, pay_full=True)
+        if res == "already_paid":
+            await query.answer("⚠️ Bu xodimga oylik allaqachon berilgan!", show_alert=True)
+        elif not res:
+            await query.answer("❌ Xodim topilmadi", show_alert=True)
+        else:
             name, paid, next_carry, tg_id, w_days = res
             await query.answer(
                 f"✅ {name} oyligini oldi ({paid:,} so'm) va hisobi 0 dan boshlandi!",
@@ -2142,26 +2420,14 @@ async def handle_payout_callbacks(
             )
             await send_payout_notification(context, name, paid, next_carry, tg_id, w_days)
 
-        kb, rem_cnt, tot_cnt = build_payout_workers_keyboard(branch)
+        kb, rem_cnt, tot_cnt, total_spent = build_payout_workers_keyboard(branch)
         if rem_cnt == 0:
-            workers = get_workers_by_branch(branch)
-            total_spent = sum(w[7] for w in workers if w[6])
-            new_month_kb = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "🔄 Yangi oyni boshlash",
-                            callback_data="start_new_month",
-                        )
-                    ]
-                ]
-            )
             await query.edit_message_text(
                 f"🎉 **{BRANCH_LABELS[branch]} filialida barcha {tot_cnt} ta xodimga oylik tarqatildi!**\n"
                 f"💰 Oylikda jami ketgan pul: **{total_spent:,} so'm**\n\n"
                 f"Keyingi oy hisob-kitobini ochish uchun tugmani bosing:",
                 parse_mode="Markdown",
-                reply_markup=new_month_kb,
+                reply_markup=_all_paid_keyboard(),
             )
         else:
             await query.edit_message_text(
@@ -2175,6 +2441,13 @@ async def handle_payout_callbacks(
     if data.startswith("pay_part_"):
         code = data.replace("pay_part_", "")
         s = get_worker_summary(code)
+        if not s:
+            await query.answer("❌ Xodim topilmadi", show_alert=True)
+            return ConversationHandler.END
+        if s["is_paid_current"]:
+            await query.answer("⚠️ Bu xodimga oylik allaqachon berilgan!", show_alert=True)
+            return ConversationHandler.END
+        await query.answer()
         context.user_data["partial_pay_code"] = code
         bal = s["current_balance"]
         bal_info = (
@@ -2184,15 +2457,16 @@ async def handle_payout_callbacks(
         )
         await query.edit_message_text(
             f"💰 **Qisman berish / Jamg'arish**\n"
-            f"👤 Xodim: **{s['name']}** ({BRANCH_LABELS[s['branch']]})\n"
+            f"👤 Xodim: **{md(s['name'])}** ({BRANCH_LABELS[s['branch']]})\n"
             f"🔄 _Tasdiqlangach kunlar 0 dan boshlanadi_\n"
             f"📊 {bal_info}\n\n"
             f"Xodimning qo'liga berilgan summani faqat raqamda kiriting\n"
-            f"_(Qolgan qismi yoki qarzi avtomatik keyingi oyga o'tadi. Agar qarz bo'lsa va pul berilmasa `0` yuboring)_:",
+            f"_(Qolgan qismi yoki qarzi avtomatik keyingi oyga o'tadi. Agar qarz bo'lsa va pul berilmasa 0 yuboring)_:",
             parse_mode="Markdown",
         )
         return PARTIAL_PAY_AMOUNT
 
+    await query.answer()
     return ConversationHandler.END
 
 
@@ -2205,51 +2479,51 @@ async def finish_partial_payout(update: Update, context: ContextTypes.DEFAULT_TY
         return PARTIAL_PAY_AMOUNT
 
     paid_now = int(text)
-    code = context.user_data.get("partial_pay_code")
-    res = archive_worker_salary(code, paid_now=paid_now)
-    if res:
-        name, paid, next_carry, tg_id, w_days = res
-        await send_payout_notification(context, name, paid, next_carry, tg_id, w_days)
+    code = context.user_data.pop("partial_pay_code", None)
+    res = archive_worker_salary(code, paid_now=paid_now) if code else None
+    if res == "already_paid":
+        await update.message.reply_text(
+            "⚠️ Bu xodimga oylik allaqachon berilgan, qayta yopilmadi.",
+            reply_markup=get_admin_menu(branch),
+        )
+        return ConversationHandler.END
+    if not res:
+        await update.message.reply_text(
+            "❌ Xodim topilmadi. Oylik tarqatish menyusidan qaytadan tanlang.",
+            reply_markup=get_admin_menu(branch),
+        )
+        return ConversationHandler.END
 
-        if next_carry > 0:
-            status_line = f"📦 Keyingi oyga jamg'arma o'tdi: **+{next_carry:,} so'm**"
-        elif next_carry < 0:
-            status_line = f"⚠️ Keyingi oyga qarz o'tdi: **-{abs(next_carry):,} so'm**"
-        else:
-            status_line = "✅ Keyingi oyga o'tadigan qoldiq: **0 so'm**"
+    name, paid, next_carry, tg_id, w_days = res
+    await send_payout_notification(context, name, paid, next_carry, tg_id, w_days)
 
-        kb, rem_cnt, tot_cnt = build_payout_workers_keyboard(branch)
-        if rem_cnt == 0:
-            workers = get_workers_by_branch(branch)
-            total_spent = sum(w[7] for w in workers if w[6])
-            new_month_kb = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "🔄 Yangi oyni boshlash",
-                            callback_data="start_new_month",
-                        )
-                    ]
-                ]
-            )
-            await update.message.reply_text(
-                f"✅ **{name}** oyligini oldi va kunlari 0 dan boshlandi!\n"
-                f"💵 Qo'liga berildi: **{paid:,} so'm**\n"
-                f"{status_line}\n\n"
-                f"🎉 **Barcha {tot_cnt} ta xodimga oylik tarqatildi!**\n"
-                f"💰 Oylikda jami ketgan pul: **{total_spent:,} so'm**",
-                parse_mode="Markdown",
-                reply_markup=new_month_kb,
-            )
-        else:
-            await update.message.reply_text(
-                f"✅ **{name}** oyligini oldi va kunlari 0 dan boshlandi!\n"
-                f"💵 Qo'liga berildi: **{paid:,} so'm**\n"
-                f"{status_line}\n\n"
-                f"📋 Ro'yxatda qolganlar (**{rem_cnt}/{tot_cnt}**):",
-                parse_mode="Markdown",
-                reply_markup=kb,
-            )
+    if next_carry > 0:
+        status_line = f"📦 Keyingi oyga jamg'arma o'tdi: **+{next_carry:,} so'm**"
+    elif next_carry < 0:
+        status_line = f"⚠️ Keyingi oyga qarz o'tdi: **-{abs(next_carry):,} so'm**"
+    else:
+        status_line = "✅ Keyingi oyga o'tadigan qoldiq: **0 so'm**"
+
+    kb, rem_cnt, tot_cnt, total_spent = build_payout_workers_keyboard(branch)
+    if rem_cnt == 0:
+        await update.message.reply_text(
+            f"✅ **{md(name)}** oyligini oldi va kunlari 0 dan boshlandi!\n"
+            f"💵 Qo'liga berildi: **{paid:,} so'm**\n"
+            f"{status_line}\n\n"
+            f"🎉 **Barcha {tot_cnt} ta xodimga oylik tarqatildi!**\n"
+            f"💰 Oylikda jami ketgan pul: **{total_spent:,} so'm**",
+            parse_mode="Markdown",
+            reply_markup=_all_paid_keyboard(),
+        )
+    else:
+        await update.message.reply_text(
+            f"✅ **{md(name)}** oyligini oldi va kunlari 0 dan boshlandi!\n"
+            f"💵 Qo'liga berildi: **{paid:,} so'm**\n"
+            f"{status_line}\n\n"
+            f"📋 Ro'yxatda qolganlar (**{rem_cnt}/{tot_cnt}**):",
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
     return ConversationHandler.END
 
 
@@ -2461,9 +2735,9 @@ async def handle_archive_view(update: Update, context: ContextTypes.DEFAULT_TYPE
         grand_total_paid += paid
         grand_total_taken += taken
         msg += (
-            f"👤 **{item.get('worker_name')}** ({item.get('paid_date', '')[:10]})\n"
+            f"👤 **{md(item.get('worker_name'))}** ({item.get('paid_date', '')[:10]})\n"
             f"   Stavka: {int(item.get('base_salary', 0)):,} | Bonus: {int(item.get('total_bonus', 0)):,} | Olgan: {taken:,} | Jarima: {pen:,}\n"
-            f"   💵 **Qo'liga berildi:** {paid:,} so'm _({item.get('note', '')})_\n\n"
+            f"   💵 **Qo'liga berildi:** {paid:,} so'm ({md(item.get('note', ''))})\n\n"
         )
 
     msg += (
@@ -2484,7 +2758,7 @@ async def handle_archive_view(update: Update, context: ContextTypes.DEFAULT_TYPE
             [InlineKeyboardButton("🔙 Orqaga", callback_data="arch_back")],
         ]
     )
-    await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=kb)
+    await query.edit_message_text(truncate_message(msg), parse_mode="Markdown", reply_markup=kb)
 
 
 async def list_workers(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2492,8 +2766,8 @@ async def list_workers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_id not in ALL_ADMIN_IDS:
         return ConversationHandler.END
     branch = get_user_branch(user_id, context)
-    workers = get_workers_by_branch(branch)
-    if not workers:
+    summaries = get_branch_summaries(branch)
+    if not summaries:
         await update.message.reply_text(
             f"{BRANCH_LABELS[branch]} filialida hozircha ishchilar yo'q.",
             reply_markup=get_admin_menu(branch),
@@ -2502,12 +2776,11 @@ async def list_workers(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     today_str = now_uz().strftime("%Y-%m-%d")
     msg = f"📋 **{BRANCH_LABELS[branch]} — Ishchilar ro'yxati (`{today_str}`):**\n\n"
-    for name, code, salary, _, is_paused, tg_id, is_paid_cur, _ in workers:
-        s = get_worker_summary(code)
+    for s in summaries:
         bal = s["current_balance"]
-        status_icon = "⏸" if is_paused else "🟢"
-        paid_tag = " [✅ Oylik olgan]" if is_paid_cur else ""
-        tg_badge = "🔔" if tg_id else "🔕"
+        status_icon = "⏸" if s["is_paused"] else "🟢"
+        paid_tag = " [✅ Oylik olgan]" if s["is_paid_current"] else ""
+        tg_badge = "🔔" if s["tg_user_id"] else "🔕"
         holat = f"Jami qoldiq: {bal:,}" if bal >= 0 else f"Jami qarz: {abs(bal):,}"
         carry_txt = ""
         if s["carryover_balance"] > 0:
@@ -2518,16 +2791,40 @@ async def list_workers(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pen_txt = f" | Jarima: {s['total_penalty']:,}" if s["total_penalty"] > 0 else ""
 
         msg += (
-            f"{status_icon} **{name}**{paid_tag} {tg_badge} | ID: `{code}`\n"
+            f"{status_icon} **{md(s['name'])}**{paid_tag} {tg_badge} | ID: `{s['code']}`\n"
             f"   Boshlagan: `{s['start_date']}` | Ishladi: {s['worked_days_cur']} kun (Pauza: {s['paused_days_cur']} kun)\n"
-            f"   Stavka: {salary:,} | Yig'ildi ({s['percent_cur']}%): {s['earned_salary_cur']:,}{carry_txt}\n"
+            f"   Stavka: {s['base_salary']:,} | Yig'ildi ({s['percent_cur']}%): {s['earned_salary_cur']:,}{carry_txt}\n"
             f"   Olgan: {s['total_taken']:,}{pen_txt} | 👉 {holat} so'm\n\n"
         )
 
-    await update.message.reply_text(
-        msg, parse_mode="Markdown", reply_markup=get_admin_menu(branch)
-    )
+    await reply_long(update.message, msg, parse_mode="Markdown", reply_markup=get_admin_menu(branch))
     return ConversationHandler.END
+
+
+async def worker_id_without_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Bot qayta ishga tushgandan keyin xodim /start bosmasdan ID yuborsa ham javob beramiz."""
+    if update.effective_user.id in ALL_ADMIN_IDS:
+        return
+    return await check_worker_stats(update, context)
+
+
+async def stale_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Eskirgan (bot qayta ishga tushganidan oldingi) tugmalar uchun javob."""
+    query = update.callback_query
+    try:
+        await query.answer("Bu tugma eskirgan. Menyudan qaytadan tanlang.", show_alert=True)
+    except Exception:
+        pass
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logging.error("Handler xatosi:", exc_info=context.error)
+    try:
+        if isinstance(update, Update) and update.effective_message and update.effective_user \
+                and update.effective_user.id in ALL_ADMIN_IDS:
+            await update.effective_message.reply_text("⚠️ Xatolik yuz berdi, amal bajarilmagan bo'lishi mumkin. Qayta urinib ko'ring.")
+    except Exception:
+        pass
 
 
 # --- APPLICATION YARATISH ---
@@ -2633,6 +2930,9 @@ def build_application():
     app.add_handler(MessageHandler(filters.Regex("^💰 Oylik tarqatish$"), distribute_salary_menu))
     app.add_handler(MessageHandler(filters.Regex("^🗄 Ma'lumotlar bazasi$"), show_database_menu))
     app.add_handler(MessageHandler(filters.Regex("^📂 Arxiv$"), show_archive_menu))
+    app.add_handler(MessageHandler(filters.Regex(r"^\s*\d{7}\s*$"), worker_id_without_start))
+    app.add_handler(CallbackQueryHandler(stale_callback))
+    app.add_error_handler(error_handler)
     return app
 
 
