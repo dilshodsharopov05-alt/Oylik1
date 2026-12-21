@@ -1,5 +1,6 @@
 import asyncio
 import calendar
+import copy
 import hashlib
 import hmac
 import io
@@ -7,6 +8,7 @@ import json
 import logging
 import os
 import random
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl
@@ -131,10 +133,39 @@ class FirebaseError(Exception):
     pass
 
 
+# Bitta doimiy ulanish (keep-alive): har so'rovda qaytadan TLS ulanish ochilmaydi
+_FB_SESSION = requests.Session()
+_FB_SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=8))
+
+# Tez-tez o'qiladigan bo'limlar xotirada saqlanadi. Barcha yozuvlar shu bot orqali
+# o'tadi va har bir yozuvdan keyin kesh tozalanadi; Firebase konsolida qo'lda
+# o'zgartirilgan bo'lsa ham CACHE_TTL soniyadan keyin yangilanadi.
+CACHED_ROOTS = ("workers", "reports", "salary_archive")
+CACHE_TTL = 30
+_FB_CACHE = {}
+_FB_CACHE_LOCK = threading.Lock()
+
+
+def _cache_root(path):
+    root = str(path).split("/", 1)[0]
+    return root if root in CACHED_ROOTS else None
+
+
+def _invalidate_cache(path):
+    root = _cache_root(path)
+    with _FB_CACHE_LOCK:
+        if root:
+            _FB_CACHE.pop(root, None)
+        elif not str(path).strip("/"):
+            _FB_CACHE.clear()
+
+
 def _fb_request(method, path, data=None, strict=False):
     """Firebase so'rovi. Xato bo'lsa None qaytaradi (strict=True bo'lsa FirebaseError)."""
+    if method != "GET":
+        _invalidate_cache(path)
     try:
-        res = requests.request(method, _fb_url(path), json=data, timeout=10)
+        res = _FB_SESSION.request(method, _fb_url(path), json=data, timeout=10)
         if res.status_code != 200:
             raise FirebaseError(f"HTTP {res.status_code}: {res.text[:200]}")
         return res.json()
@@ -146,7 +177,35 @@ def _fb_request(method, path, data=None, strict=False):
 
 
 def fb_get(path, strict=False):
-    return _fb_request("GET", path, strict=strict)
+    root = _cache_root(path)
+    if strict or not root:
+        return _fb_request("GET", path, strict=strict)
+
+    now_ts = time.monotonic()
+    with _FB_CACHE_LOCK:
+        entry = _FB_CACHE.get(root)
+    if entry is None or now_ts - entry[0] > CACHE_TTL:
+        data = _fb_request("GET", root)
+        if data is None and entry is None:
+            # Firebase javob bermadi yoki bo'lim bo'sh — keshlamaymiz
+            return None if "/" in str(path) else data
+        if data is not None or entry is None:
+            entry = (now_ts, data)
+            with _FB_CACHE_LOCK:
+                _FB_CACHE[root] = entry
+
+    node = entry[1]
+    for part in [p for p in str(path).split("/")[1:] if p]:
+        if not isinstance(node, dict):
+            # Firebase ro'yxat qaytargan bo'lishi mumkin
+            if isinstance(node, list) and part.isdigit() and int(part) < len(node):
+                node = node[int(part)]
+                continue
+            return None
+        node = node.get(part)
+        if node is None:
+            return None
+    return copy.deepcopy(node)
 
 
 def fb_put(path, data):
@@ -162,8 +221,9 @@ def fb_post(path, data):
 
 
 def fb_delete(path):
+    _invalidate_cache(path)
     try:
-        res = requests.delete(_fb_url(path), timeout=10)
+        res = _FB_SESSION.delete(_fb_url(path), timeout=10)
         if res.status_code != 200:
             raise FirebaseError(f"HTTP {res.status_code}: {res.text[:200]}")
         return True
@@ -821,13 +881,18 @@ async def api_get_state(request):
             headers=CORS_HEADERS,
         )
 
+    def load_state():
+        return fb_get("workers") or {}, fb_get("reports") or {}, fb_get("salary_archive") or {}
+
+    # Firebase o'qish alohida oqimda — WebApp so'rovi botni to'xtatib qo'ymasin
+    workers, reports, archive = await asyncio.to_thread(load_state)
     return web.json_response(
         {
             "ok": True,
             "admin": admin,
-            "workers": fb_get("workers") or {},
-            "reports": fb_get("reports") or {},
-            "archive": fb_get("salary_archive") or {},
+            "workers": workers,
+            "reports": reports,
+            "archive": archive,
         },
         headers=CORS_HEADERS,
     )
