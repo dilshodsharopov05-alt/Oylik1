@@ -64,6 +64,7 @@ BRANCH_LABELS = {
 
 FIREBASE_URL = "https://ishchilar-oyligi-default-rtdb.asia-southeast1.firebasedatabase.app"
 WEBAPP_URL = "https://dilshodsharopov05-alt.github.io/Oylik-bot/"
+WORKER_WEBAPP_URL = "https://dilshodsharopov05-alt.github.io/Oylik-bot/worker.html"
 
 UZ_TZ = timezone(timedelta(hours=5))
 
@@ -82,7 +83,8 @@ def get_user_branch(user_id, context: ContextTypes.DEFAULT_TYPE):
 
 
 # --- TELEGRAM WEBAPP INITDATA KRIPTOGRAFIK TEKSHIRUVI ---
-def verify_telegram_webapp_user(init_data_raw: str):
+def verify_telegram_init_data(init_data_raw: str):
+    """Telegram imzosini tekshiradi va foydalanuvchi ID sini qaytaradi (har qanday foydalanuvchi)."""
     if not init_data_raw or not TELEGRAM_TOKEN:
         return None
     try:
@@ -113,12 +115,17 @@ def verify_telegram_webapp_user(init_data_raw: str):
             return None
         user_obj = json.loads(user_json)
         uid = int(user_obj.get("id", 0))
-        if uid not in ALL_ADMIN_IDS:
-            return None
-        return {"id": uid, "name": ADMIN_NAMES[uid]}
+        return uid or None
     except Exception as e:
         logging.warning(f"WebApp auth xatosi: {e}")
         return None
+
+
+def verify_telegram_webapp_user(init_data_raw: str):
+    uid = verify_telegram_init_data(init_data_raw)
+    if not uid or uid not in ALL_ADMIN_IDS:
+        return None
+    return {"id": uid, "name": ADMIN_NAMES[uid]}
 
 
 # --- FIREBASE REALTIME DATABASE FUNKSIYALARI ---
@@ -898,6 +905,91 @@ async def api_get_state(request):
     )
 
 
+async def api_worker_me(request):
+    """Xodim uchun faqat o'qish: Telegram akkauntiga ulangan xodimning o'z hisobi."""
+    uid = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    if not uid:
+        return web.json_response(
+            {"ok": False, "error": "Ruxsat yo'q (Noto'g'ri Telegram imzosi)"},
+            status=401,
+            headers=CORS_HEADERS,
+        )
+
+    def load():
+        workers = fb_get("workers") or {}
+        codes = [
+            code for code, w in workers.items()
+            if isinstance(w, dict) and w.get("tg_user_id") and str(w.get("tg_user_id")) == str(uid)
+        ]
+        if not codes:
+            return []
+        reports = fb_get("reports") or {}
+        archive = fb_get("salary_archive") or {}
+        result = []
+        for code in codes:
+            s = get_worker_summary(code, w=workers[code], all_reports=reports)
+            if not s:
+                continue
+            archives = [
+                {
+                    "period_month": a.get("period_month", ""),
+                    "period_start": a.get("period_start", ""),
+                    "period_end": a.get("period_end", ""),
+                    "paid_date": a.get("paid_date", ""),
+                    "worked_days": int(a.get("worked_days", 0) or 0),
+                    "earned_salary": int(a.get("earned_salary", 0) or 0),
+                    "total_bonus": int(a.get("total_bonus", 0) or 0),
+                    "total_taken": int(a.get("total_taken", 0) or 0),
+                    "total_penalty": int(a.get("total_penalty", 0) or 0),
+                    "paid_amount": int(a.get("paid_amount", 0) or 0),
+                    "next_carryover": int(a.get("next_carryover", 0) or 0),
+                }
+                for a in archive.values()
+                if isinstance(a, dict) and a.get("worker_id_code") == code
+            ]
+            archives.sort(key=lambda a: a["paid_date"], reverse=True)
+            result.append({
+                "name": s["name"],
+                "branch": s["branch"],
+                "branch_label": BRANCH_LABELS.get(s["branch"], s["branch"]),
+                "base_salary": s["base_salary"],
+                "carryover_balance": s["carryover_balance"],
+                "start_date": s["start_date"],
+                "is_paused": s["is_paused"],
+                "worked_days": s["worked_days_cur"],
+                "paused_days": s["paused_days_cur"],
+                "percent": s["percent_cur"],
+                "earned_salary": s["earned_salary_cur"],
+                "total_bonus": s["total_bonus"],
+                "total_taken": s["total_taken"],
+                "total_penalty": s["total_penalty"],
+                "current_balance": s["current_balance"],
+                "transactions": [
+                    {"amount": t[0], "type": t[1], "note": t[2], "date": t[3]}
+                    for t in s["transactions"]
+                ],
+                "archives": archives[:24],
+            })
+        return result
+
+    try:
+        workers = await asyncio.to_thread(load)
+    except Exception as e:
+        logging.exception(f"Xodim API xatosi: {e}")
+        return web.json_response({"ok": False, "error": "Server xatosi"}, status=500, headers=CORS_HEADERS)
+
+    if not workers:
+        return web.json_response(
+            {"ok": False, "error": "not_linked"},
+            status=404,
+            headers=CORS_HEADERS,
+        )
+    return web.json_response(
+        {"ok": True, "today": now_uz().strftime("%Y-%m-%d"), "workers": workers},
+        headers=CORS_HEADERS,
+    )
+
+
 async def api_action(request):
     init_data = request.headers.get("X-Telegram-Init-Data", "")
     admin = verify_telegram_webapp_user(init_data)
@@ -1352,6 +1444,43 @@ async def set_admin_menu_button(bot, chat_id):
         logging.warning(f"Menu tugmasi o'rnatilmadi ({chat_id}): {e}")
 
 
+def worker_webapp_inline_keyboard():
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("📱 Hisobimni WebApp'da ochish", web_app=WebAppInfo(url=WORKER_WEBAPP_URL))]]
+    )
+
+
+async def set_worker_menu_button(bot, chat_id):
+    """Xodim chatidagi pastki chap "Menu" tugmasini xodim WebApp'iga aylantiradi."""
+    try:
+        await bot.set_chat_menu_button(
+            chat_id=chat_id,
+            menu_button=MenuButtonWebApp(text="📱 Hisobim", web_app=WebAppInfo(url=WORKER_WEBAPP_URL)),
+        )
+    except Exception as e:
+        logging.warning(f"Xodim menu tugmasi o'rnatilmadi ({chat_id}): {e}")
+
+
+async def set_worker_menu_buttons_for_bound(bot):
+    """Telegramga ulangan xodimlarga /start bosmasdan ham "📱 Hisobim" tugmasi ko'rinsin."""
+    try:
+        workers = await asyncio.to_thread(fb_get, "workers") or {}
+        tg_ids = set()
+        for w in workers.values():
+            if isinstance(w, dict) and w.get("tg_user_id"):
+                try:
+                    tg_ids.add(int(w["tg_user_id"]))
+                except (TypeError, ValueError):
+                    pass
+        for tg_id in tg_ids:
+            if tg_id in ALL_ADMIN_IDS:
+                continue
+            await set_worker_menu_button(bot, tg_id)
+            await asyncio.sleep(0.1)
+    except Exception as e:
+        logging.warning(f"Xodim menu tugmalari o'rnatilmadi: {e}")
+
+
 async def open_webapp_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if user_id not in ALL_ADMIN_IDS:
@@ -1368,6 +1497,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if user_id in ALL_ADMIN_IDS and update.effective_chat.type == "private":
         await set_admin_menu_button(context.bot, update.effective_chat.id)
+    elif update.effective_chat.type == "private":
+        await set_worker_menu_button(context.bot, update.effective_chat.id)
     else:
         try:
             await context.bot.set_chat_menu_button(
@@ -1991,6 +2122,12 @@ async def check_worker_stats(update: Update, context: ContextTypes.DEFAULT_TYPE)
             msg += f"• {date[:16]} | {label}: {amount:,} so'm{note_str}\n"
 
     await reply_long(update.message, msg, parse_mode="Markdown", reply_markup=WORKER_MENU)
+    if update.effective_chat.type == "private":
+        await set_worker_menu_button(context.bot, update.effective_chat.id)
+        await update.message.reply_text(
+            "📱 Hisobingizni qulay ko'rinishda (oylar bo'yicha tarix bilan) ko'rish uchun:",
+            reply_markup=worker_webapp_inline_keyboard(),
+        )
     return WORKER_CHECK_ID
 
 
@@ -3214,6 +3351,8 @@ async def run_bot_and_server():
     web_app.router.add_route("OPTIONS", "/api/action", api_options)
     web_app.router.add_get("/api/state", api_get_state)
     web_app.router.add_post("/api/action", api_action)
+    web_app.router.add_route("OPTIONS", "/api/me", api_options)
+    web_app.router.add_get("/api/me", api_worker_me)
 
     runner = web.AppRunner(web_app)
     await runner.setup()
@@ -3230,6 +3369,7 @@ async def run_bot_and_server():
     # Adminlarga /start bosmasdan ham pastki "Panel" tugmasi ko'rinsin
     for admin_id in ALL_ADMIN_IDS:
         await set_admin_menu_button(bot_app.bot, admin_id)
+    asyncio.create_task(set_worker_menu_buttons_for_bound(bot_app.bot))
     await bot_app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
     logging.info("Telegram bot polling rejimida ishga tushdi!")
 
