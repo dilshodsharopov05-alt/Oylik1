@@ -1170,6 +1170,142 @@ async def _api_action_inner(request, body):
 
 
 # --- HAR OYNING 1-SANASI 09:00 AVTOMATIK ESLATMA VA BACKUP ---
+# --- XAMIR SANAGICH (KAMERA) ---
+# Sexdagi mini-kompyuter xamirlarni kameradan sanab, /api/dough ga yuboradi.
+# Baza: dough/<smena>/batches/<id> va dough/<smena>/watched (kuzatilgan soniyalar).
+DOUGH_RECIPIENTS = [1264738478]
+DOUGH_SHIFT_HOURS = 12
+DOUGH_MIXERS = {1: "Oldingi", 2: "Orqadagi"}
+_last_dough_report = None
+
+
+def dough_key():
+    """Kompyuter uchun kalit. Bot tokenidan hosil qilinadi, tokenni oshkor qilmaydi."""
+    return hmac.new(TELEGRAM_TOKEN.encode("utf-8"), b"xamir-sanagich", hashlib.sha256).hexdigest()[:32]
+
+
+def dough_shift(moment):
+    """Vaqt qaysi smenaga tegishli: (kalit, boshlanishi). Smenalar 07:00-19:00 va 19:00-07:00."""
+    start = moment.replace(minute=0, second=0, microsecond=0)
+    if 7 <= moment.hour < 19:
+        return f"{start:%Y-%m-%d}-kun", start.replace(hour=7)
+    if moment.hour < 7:
+        start -= timedelta(days=1)
+    return f"{start:%Y-%m-%d}-tun", start.replace(hour=19)
+
+
+async def api_dough(request):
+    if not hmac.compare_digest(request.headers.get("X-Dough-Key", "").encode("utf-8"), dough_key().encode("utf-8")):
+        return web.json_response({"ok": False, "error": "Kalit noto'g'ri"}, status=401)
+
+    writes = []
+    try:
+        body = await request.json()
+        for b in body.get("batches", []):
+            moment = datetime.strptime(b["time"], "%Y-%m-%d %H:%M:%S")
+            mixer = int(b["mixer"])
+            if mixer not in DOUGH_MIXERS:
+                raise ValueError("mixer")
+            # Id vaqt va qorg'ichdan tuziladi: qayta yuborilgan xamir ikki marta yozilmaydi
+            batch_id = f"{moment:%Y%m%d%H%M%S}-{mixer}"
+            writes.append((
+                f"dough/{dough_shift(moment)[0]}/batches/{batch_id}",
+                {"mixer": mixer, "time": f"{moment:%Y-%m-%d %H:%M:%S}"},
+            ))
+        for start, seconds in body.get("watched", {}).items():
+            shift = dough_shift(datetime.strptime(start, "%Y-%m-%d %H:%M:%S"))[0]
+            writes.append((f"dough/{shift}/watched", max(0, int(seconds))))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return web.json_response({"ok": False, "error": "Ma'lumotlar noto'g'ri"}, status=400)
+
+    def save():
+        return all(fb_put(path, data) is not None for path, data in writes)
+
+    if not await asyncio.to_thread(save):
+        # Kompyuter ma'lumotni saqlab turadi va keyinroq qayta yuboradi
+        return web.json_response({"ok": False, "error": "Baza javob bermadi"}, status=503)
+    return web.json_response({"ok": True})
+
+
+def format_dough_report(data, start, now):
+    """Bitta smena hisoboti. now smena tugashidan oldin bo'lsa, hozirgacha bo'lgan holat."""
+    data = data or {}
+    end = start + timedelta(hours=DOUGH_SHIFT_HOURS)
+    batches = [b for b in (data.get("batches") or {}).values() if isinstance(b, dict)]
+    counts = {m: sum(1 for b in batches if b.get("mixer") == m) for m in DOUGH_MIXERS}
+    name = "Kunduzgi" if start.hour == 7 else "Tungi"
+    lines = [
+        f"🥣 {name} smena, {start:%d.%m.%Y} ({start:%H:%M}-{end:%H:%M})",
+        f"Jami xamir: {len(batches)} ta" + (" (hozircha)" if now < end else ""),
+    ]
+    lines += [f"  • {label} qorg'ich: {counts[m]} ta" for m, label in DOUGH_MIXERS.items()]
+    elapsed = (min(now, end) - start).total_seconds()
+    missed = int((elapsed - int(data.get("watched") or 0)) // 60)
+    if missed >= 15:
+        lines.append(
+            f"⚠️ Kamera {missed // 60} soat {missed % 60} daqiqa kuzatilmadi, son kam chiqqan bo'lishi mumkin."
+        )
+    return "\n".join(lines)
+
+
+async def maybe_send_dough_report(bot):
+    """Smena tugagach (07:00 va 19:00) uning xamir sonini adminga yuboradi."""
+    global _last_dough_report
+    now = now_uz()
+    shift, start = dough_shift(dough_shift(now)[1] - timedelta(hours=1))
+    # Oxirgi xamir yetib kelishi uchun 2 daqiqa kutamiz
+    if _last_dough_report == shift or now < start + timedelta(hours=DOUGH_SHIFT_HOURS, minutes=2):
+        return
+
+    def load():
+        if fb_get("meta/last_dough_report") == shift:
+            return "sent"
+        data = fb_get(f"dough/{shift}", strict=True)
+        if data is None:
+            # Kompyuter bu smenada ishlamagan: oldingi smenada ishlagan bo'lsagina ogohlantiramiz
+            before = dough_shift(start - timedelta(hours=1))[0]
+            return {} if fb_get(f"dough/{before}", strict=True) else "off"
+        return data
+
+    data = await asyncio.to_thread(load)
+    if isinstance(data, dict):
+        text = format_dough_report(data, start, now)
+        sent = False
+        for admin_id in DOUGH_RECIPIENTS:
+            try:
+                await bot.send_message(chat_id=admin_id, text=text)
+                sent = True
+            except Exception as e:
+                logging.error(f"Xamir hisoboti yuborilmadi ({admin_id}): {e}")
+        if not sent:
+            return
+        await asyncio.to_thread(fb_put, "meta/last_dough_report", shift)
+    _last_dough_report = shift
+
+
+async def dough_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/xamir: joriy smenada hozirgacha nechta xamir bo'lgani."""
+    if update.effective_user.id not in DOUGH_RECIPIENTS:
+        return
+    now = now_uz()
+    shift, start = dough_shift(now)
+    try:
+        data = await asyncio.to_thread(fb_get, f"dough/{shift}", True)
+    except FirebaseError:
+        await update.message.reply_text("⚠️ Baza javob bermadi, birozdan keyin qayta urinib ko'ring.")
+        return
+    await update.message.reply_text(format_dough_report(data, start, now))
+
+
+async def dough_show_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/xamir_kalit: mini-kompyuterni botga ulash kaliti (faqat shaxsiy chatda)."""
+    if update.effective_user.id not in DOUGH_RECIPIENTS or update.effective_chat.type != "private":
+        return
+    await update.message.reply_text(
+        f"Mini-kompyuter uchun kalit:\n{dough_key()}\n\nUni faqat sexdagi kompyuterga kiriting."
+    )
+
+
 async def monthly_reminder_loop(bot_app):
     # Yuborilgan oy Firebase'da saqlanadi: Render qayta ishga tushsa ham eslatma
     # ikki marta ketmaydi, server 09:00 da uxlab qolgan bo'lsa ham kun davomida yuboriladi.
@@ -1193,6 +1329,11 @@ async def monthly_reminder_loop(bot_app):
             await maybe_send_daily_backup(bot_app.bot)
         except Exception as e:
             logging.error(f"Kunlik zaxira xatosi: {e}")
+
+        try:
+            await maybe_send_dough_report(bot_app.bot)
+        except Exception as e:
+            logging.error(f"Xamir hisoboti xatosi: {e}")
 
         await asyncio.sleep(60)
 
@@ -3319,6 +3460,8 @@ def build_application():
             handle_pause_callback, pattern="^(toggle_pause_|pause_close)"
         )
     )
+    app.add_handler(CommandHandler("xamir", dough_status))
+    app.add_handler(CommandHandler("xamir_kalit", dough_show_key))
     app.add_handler(conv_handler)
     app.add_handler(MessageHandler(filters.Regex("^🏢 Filial:"), switch_branch_handler))
     app.add_handler(MessageHandler(filters.Regex("^⏸ Pauza / Ishga qaytarish$"), pause_menu))
@@ -3353,6 +3496,7 @@ async def run_bot_and_server():
     web_app.router.add_post("/api/action", api_action)
     web_app.router.add_route("OPTIONS", "/api/me", api_options)
     web_app.router.add_get("/api/me", api_worker_me)
+    web_app.router.add_post("/api/dough", api_dough)
 
     runner = web.AppRunner(web_app)
     await runner.setup()
