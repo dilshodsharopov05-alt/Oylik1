@@ -1097,11 +1097,147 @@ async def monthly_reminder_loop(bot_app):
         except Exception as e:
             logging.error(f"Monthly reminder loop xatosi: {e}")
 
+        try:
+            await maybe_send_daily_backup(bot_app.bot)
+        except Exception as e:
+            logging.error(f"Kunlik zaxira xatosi: {e}")
+
         await asyncio.sleep(60)
+
+
+# --- HAR KUNI 23:30 DA BUTUN BAZANING ZAXIRA NUSXASI (FAQAT O'QISH) ---
+BACKUP_RECIPIENTS = [1264738478]
+BACKUP_HOUR, BACKUP_MINUTE = 23, 30
+_last_backup_day = None
+
+
+async def maybe_send_daily_backup(bot):
+    """Butun Firebase bazasini JSON fayl qilib adminga yuboradi.
+    Bazada hech narsa o'zgartirilmaydi — faqat o'qiladi (meta belgisidan tashqari)."""
+    global _last_backup_day
+    now = now_uz()
+    day = now.strftime("%Y-%m-%d")
+    if (now.hour, now.minute) < (BACKUP_HOUR, BACKUP_MINUTE) or _last_backup_day == day:
+        return
+    if fb_get("meta/last_daily_backup") == day:
+        _last_backup_day = day
+        return
+
+    data = await asyncio.to_thread(fb_get, "")  # butun baza
+    if data is None:
+        logging.error("Kunlik zaxira: Firebase'dan ma'lumot olinmadi, keyinroq qayta uriniladi")
+        return
+
+    payload = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+    workers_cnt = len(data.get("workers") or {}) if isinstance(data, dict) else 0
+    reports_cnt = len(data.get("reports") or {}) if isinstance(data, dict) else 0
+    archive_cnt = len(data.get("salary_archive") or {}) if isinstance(data, dict) else 0
+
+    sent = False
+    for admin_id in BACKUP_RECIPIENTS:
+        try:
+            await bot.send_document(
+                chat_id=admin_id,
+                document=io.BytesIO(payload),
+                filename=f"Baza_zaxira_{day}.json",
+                caption=(
+                    f"🗄 Kunlik zaxira nusxa ({day})\n"
+                    f"Xodimlar: {workers_cnt} | Amaliyotlar: {reports_cnt} | Arxiv: {archive_cnt}\n"
+                    f"Faylni saqlab qo'ying — kerak bo'lsa baza shu fayldan tiklanadi."
+                ),
+                disable_notification=True,
+            )
+            sent = True
+        except Exception as e:
+            logging.error(f"Zaxira yuborilmadi ({admin_id}): {e}")
+
+    if sent:
+        _last_backup_day = day
+        fb_put("meta/last_daily_backup", day)
+
+
+def build_branch_month_report(branch, closed_period):
+    """Oy yakuni uchun filial hisoboti: joriy holat, ochiq amaliyotlar va o'tgan oy to'lovlari."""
+    summaries = get_branch_summaries(branch)
+    h_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+    h_font = Font(bold=True, color="FFFFFF")
+    total_fill = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
+    total_font = Font(bold=True, color="1E3A8A")
+
+    def style_header(ws):
+        for c in ws[1]:
+            c.fill = h_fill
+            c.font = h_font
+            c.alignment = Alignment(horizontal="center", vertical="center")
+
+    def autosize(ws):
+        for col in ws.columns:
+            ws.column_dimensions[col[0].column_letter].width = max(len(str(c.value or "")) for c in col) + 4
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Joriy holat"
+    ws.append([
+        "Xodim", "ID", "Holati", "Boshlagan", "Ishlagan kun", "Pauza kun", "Stavka",
+        "Ishlab topdi", "O'tgan qoldiq", "Bonus", "Avans", "Jarima", "Beriladigan (sof qoldiq)",
+    ])
+    style_header(ws)
+    tot = [0] * 6
+    for s in summaries:
+        vals = [s["earned_salary_cur"], s["carryover_balance"], s["total_bonus"], s["total_taken"], s["total_penalty"], s["current_balance"]]
+        tot = [a + b for a, b in zip(tot, vals)]
+        ws.append([
+            s["name"], s["code"], "Pauzada" if s["is_paused"] else "Ishlayapti", s["start_date"],
+            s["worked_days_cur"], s["paused_days_cur"], s["base_salary"], *vals,
+        ])
+    ws.append(["JAMI", f"{len(summaries)} nafar", "", "", "", "", "", *tot])
+    for c in ws[ws.max_row]:
+        c.fill = total_fill
+        c.font = total_font
+    autosize(ws)
+
+    ws2 = wb.create_sheet("Ochiq amaliyotlar")
+    ws2.append(["Sana", "Xodim", "Turi", "Summa", "Izoh"])
+    style_header(ws2)
+    tx_rows = []
+    for s in summaries:
+        for amount, t_type, note, date_s, _ in s["transactions"]:
+            tx_rows.append([date_s, s["name"], tx_type_label(t_type), amount, note])
+    for row in sorted(tx_rows, key=lambda r: r[0]):
+        ws2.append(row)
+    autosize(ws2)
+
+    arch_rows = [
+        a for a in get_archive_by_branch(branch)
+        if (a.get("period_month") or a.get("paid_date", "")[:7]) == closed_period
+    ]
+    ws3 = wb.create_sheet(f"{closed_period} to'lovlar")
+    ws3.append(["Sana", "Xodim", "Ishlagan kun", "Ishlab topdi", "Bonus", "Avans", "Jarima", "Qo'liga berildi", "Keyingi oyga o'tdi"])
+    style_header(ws3)
+    paid_sum = 0
+    for a in sorted(arch_rows, key=lambda x: x.get("paid_date", "")):
+        paid_sum += int(a.get("paid_amount", 0))
+        ws3.append([
+            a.get("paid_date", ""), a.get("worker_name", ""), a.get("worked_days", ""),
+            int(a.get("earned_salary", 0) or 0), int(a.get("total_bonus", 0)), int(a.get("total_taken", 0)),
+            int(a.get("total_penalty", 0)), int(a.get("paid_amount", 0)), int(a.get("next_carryover", 0)),
+        ])
+    ws3.append(["JAMI", f"{len(arch_rows)} ta to'lov", "", "", "", "", "", paid_sum, ""])
+    for c in ws3[ws3.max_row]:
+        c.fill = total_fill
+        c.font = total_font
+    autosize(ws3)
+
+    bio = io.BytesIO()
+    wb.save(bio)
+    bio.seek(0)
+    return bio, len(summaries), tot[5]
 
 
 async def send_monthly_report(bot, now):
     today_str = now.strftime("%Y-%m-%d")
+    prev_month_last_day = now.replace(day=1) - timedelta(days=1)
+    closed_period = prev_month_last_day.strftime("%Y-%m")
     lines = [
         f"🔔 **OYLIK TARQATISH ESLATMASI (`{today_str}`)**",
         "Bugun oyning 1-sanasi! Ikkala filial bo'yicha joriy hisob-kitob:\n",
@@ -1131,6 +1267,17 @@ async def send_monthly_report(bot, now):
                 filename=f"Oylik_Zaxira_{today_str}.xlsx",
                 caption="📊 Har oyning 1-sanasi avtomatik Excel zaxira hisoboti.",
             )
+            for br in ("labzak", "qoraqamish"):
+                rep_bio, cnt, payable = build_branch_month_report(br, closed_period)
+                await bot.send_document(
+                    chat_id=admin_id,
+                    document=rep_bio,
+                    filename=f"Oy_yakuni_{BRANCH_LABELS[br]}_{closed_period}.xlsx",
+                    caption=(
+                        f"📑 {BRANCH_LABELS[br]} — {closed_period} oy yakuni hisoboti\n"
+                        f"Xodimlar: {cnt} | Hozir beriladigan jami: {payable:,} so'm"
+                    ),
+                )
         except Exception as e:
             logging.error(f"Oylik eslatma yuborilmadi ({admin_id}): {e}")
 
@@ -2671,6 +2818,114 @@ async def show_archive_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
+def build_archive_month_excel(branch, period, all_arch=None):
+    """Filialning bitta oy (period_month) bo'yicha oylik tarqatish arxivi Excel fayli."""
+    if all_arch is None:
+        all_arch = get_archive_by_branch(branch)
+    rows = [
+        item
+        for item in all_arch
+        if (item.get("period_month") or item.get("paid_date", "")[:7]) == period
+    ]
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = f"{period} Oylik"
+
+    headers = [
+        "Filial",
+        "Davr (Oy)",
+        "Xodim Ismi",
+        "100% Stavka",
+        "O'tgan Qoldiq",
+        "Bonus",
+        "Olingan Avans",
+        "Jarima",
+        "Qo'liga Berildi",
+        "Keyingi Oyga O'tdi",
+        "Izoh",
+        "Sana",
+    ]
+    ws.append(headers)
+
+    header_fill = PatternFill(start_color="1D4ED8", end_color="1D4ED8", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    sum_bonus = 0
+    sum_taken = 0
+    sum_penalty = 0
+    sum_paid = 0
+
+    for item in rows:
+        b_val = int(item.get("total_bonus", 0))
+        t_val = int(item.get("total_taken", 0))
+        pen_val = int(item.get("total_penalty", 0))
+        p_val = int(item.get("paid_amount", 0))
+        sum_bonus += b_val
+        sum_taken += t_val
+        sum_penalty += pen_val
+        sum_paid += p_val
+
+        ws.append(
+            [
+                BRANCH_LABELS[item.get("branch") or "labzak"],
+                period,
+                item.get("worker_name", ""),
+                int(item.get("base_salary", 0)),
+                int(item.get("prev_carryover", 0)),
+                b_val,
+                t_val,
+                pen_val,
+                p_val,
+                int(item.get("next_carryover", 0)),
+                item.get("note", ""),
+                item.get("paid_date", ""),
+            ]
+        )
+
+    ws.append(
+        [
+            BRANCH_LABELS[branch],
+            period,
+            "JAMI (1 OYLIK)",
+            "",
+            "",
+            sum_bonus,
+            sum_taken,
+            sum_penalty,
+            sum_paid,
+            "",
+            f"{len(rows)} nafar xodim",
+            "",
+        ]
+    )
+    total_row_idx = ws.max_row
+    total_fill = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
+    total_font = Font(bold=True, color="1E3A8A")
+    for cell in ws[total_row_idx]:
+        cell.fill = total_fill
+        cell.font = total_font
+
+    for col in ws.columns:
+        max_len = 0
+        col_letter = col[0].column_letter
+        for cell in col:
+            val_len = len(str(cell.value or ""))
+            if val_len > max_len:
+                max_len = val_len
+        ws.column_dimensions[col_letter].width = max_len + 4
+
+    bio = io.BytesIO()
+    wb.save(bio)
+    bio.seek(0)
+    return bio, len(rows)
+
+
 async def handle_archive_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     user_id = query.from_user.id
@@ -2683,107 +2938,7 @@ async def handle_archive_view(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if query.data.startswith("arch_excel_"):
         period = query.data.replace("arch_excel_", "")
-        rows = [
-            item
-            for item in all_arch
-            if (item.get("period_month") or item.get("paid_date", "")[:7]) == period
-        ]
-
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = f"{period} Oylik"
-
-        headers = [
-            "Filial",
-            "Davr (Oy)",
-            "Xodim Ismi",
-            "100% Stavka",
-            "O'tgan Qoldiq",
-            "Bonus",
-            "Olingan Avans",
-            "Jarima",
-            "Qo'liga Berildi",
-            "Keyingi Oyga O'tdi",
-            "Izoh",
-            "Sana",
-        ]
-        ws.append(headers)
-
-        header_fill = PatternFill(start_color="1D4ED8", end_color="1D4ED8", fill_type="solid")
-        header_font = Font(bold=True, color="FFFFFF")
-
-        for cell in ws[1]:
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal="center", vertical="center")
-
-        sum_bonus = 0
-        sum_taken = 0
-        sum_penalty = 0
-        sum_paid = 0
-
-        for item in rows:
-            b_val = int(item.get("total_bonus", 0))
-            t_val = int(item.get("total_taken", 0))
-            pen_val = int(item.get("total_penalty", 0))
-            p_val = int(item.get("paid_amount", 0))
-            sum_bonus += b_val
-            sum_taken += t_val
-            sum_penalty += pen_val
-            sum_paid += p_val
-
-            ws.append(
-                [
-                    BRANCH_LABELS[item.get("branch") or "labzak"],
-                    period,
-                    item.get("worker_name", ""),
-                    int(item.get("base_salary", 0)),
-                    int(item.get("prev_carryover", 0)),
-                    b_val,
-                    t_val,
-                    pen_val,
-                    p_val,
-                    int(item.get("next_carryover", 0)),
-                    item.get("note", ""),
-                    item.get("paid_date", ""),
-                ]
-            )
-
-        ws.append(
-            [
-                BRANCH_LABELS[branch],
-                period,
-                "JAMI (1 OYLIK)",
-                "",
-                "",
-                sum_bonus,
-                sum_taken,
-                sum_penalty,
-                sum_paid,
-                "",
-                f"{len(rows)} nafar xodim",
-                "",
-            ]
-        )
-        total_row_idx = ws.max_row
-        total_fill = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
-        total_font = Font(bold=True, color="1E3A8A")
-        for cell in ws[total_row_idx]:
-            cell.fill = total_fill
-            cell.font = total_font
-
-        for col in ws.columns:
-            max_len = 0
-            col_letter = col[0].column_letter
-            for cell in col:
-                val_len = len(str(cell.value or ""))
-                if val_len > max_len:
-                    max_len = val_len
-            ws.column_dimensions[col_letter].width = max_len + 4
-
-        bio = io.BytesIO()
-        wb.save(bio)
-        bio.seek(0)
+        bio, _ = build_archive_month_excel(branch, period, all_arch)
         file_name = f"Oylik_{BRANCH_LABELS[branch]}_{period}.xlsx"
 
         await query.message.reply_document(
