@@ -1,4 +1,4 @@
-# Xamir sanagichni Windows 11 ga o'rnatadi (administrator huquqi bilan ishlaydi).
+# Xamir sanagichni Windows 10/11 ga o'rnatadi (administrator huquqi bilan ishlaydi).
 $ErrorActionPreference = "Stop"
 $dir = Join-Path $env:ProgramFiles "XamirSanagich"
 $task = "XamirSanagich"
@@ -28,6 +28,12 @@ Write-Host "3/4 Kamera va bot..."
 Write-Host "4/4 Avtomatik ishga tushirish..."
 powercfg /change standby-timeout-ac 0
 powercfg /change hibernate-timeout-ac 0
+powercfg /change standby-timeout-dc 0
+powercfg /change hibernate-timeout-dc 0
+# Noutbuk qopqog'i yopilsa ham ishlayveradi
+powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
+powercfg /setdcvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
+powercfg /setactive SCHEME_CURRENT
 $action = New-ScheduledTaskAction -Execute $venv -Argument "`"$dir\sanagich.py`"" -WorkingDirectory $dir
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries

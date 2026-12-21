@@ -13,6 +13,7 @@ import json
 import logging
 import logging.handlers
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -97,8 +98,8 @@ def is_running(frames, areas):
     return True
 
 
-def ffmpeg_input(source):
-    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-nostdin"]
+def ffmpeg_input(source, level="error"):
+    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-v", level, "-nostdin"]
     if source.startswith("rtsp://"):
         cmd += ["-rtsp_transport", "tcp"]
     return cmd + ["-i", source]
@@ -226,8 +227,9 @@ def sender(store, key, wake):
 
 
 def camera_url(cfg):
+    # Oqim 2 - yengil (past sifatli) tasvir: eski noutbukka ham og'irlik qilmaydi, sanashga yetadi
     return (f"rtsp://{quote(cfg['login'], safe='')}:{quote(cfg['parol'], safe='')}@{cfg['ip']}:554"
-            f"/Streaming/channels/{cfg['kamera']}01")
+            f"/Streaming/channels/{cfg['kamera']}0{cfg.get('oqim', 2)}")
 
 
 def run():
@@ -267,20 +269,25 @@ def setup():
             "login": input("Login [admin]: ").strip() or "admin",
             "parol": getpass.getpass("Parol (yozganda ko'rinmaydi): "),
             "kamera": int(input("Kamera raqami [1]: ").strip() or 1),
+            "oqim": 2,
         }
         picture = HERE / "kamera.jpg"
         print("Kameraga ulanmoqda...")
         try:
             res = subprocess.run(
-                ffmpeg_input(camera_url(cfg)) + ["-frames:v", "1", "-y", str(picture)],
+                ffmpeg_input(camera_url(cfg), "info") + ["-frames:v", "1", "-y", str(picture)],
                 capture_output=True, timeout=40, creationflags=NO_WINDOW)
-            error = res.stderr.decode("utf-8", "replace") if res.returncode else ""
+            info = res.stderr.decode("utf-8", "replace")
+            error = info if res.returncode else ""
         except subprocess.TimeoutExpired:
             error = "javob kelmadi"
         if not error:
             break
         print("ULANMADI:", error.replace(quote(cfg["parol"], safe=""), "***").strip()[-300:], "\nQaytadan kiriting.\n")
-    print("Kamera ulandi.")
+    video = re.search(r"Video:.*?(\d{3,4}x\d{3,4}).*?([\d.]+) fps", info)
+    print("Kamera ulandi.", f"Tasvir {video[1]}, {video[2]} kadr/s." if video else "")
+    if video and float(video[2]) < 8:
+        print("DIQQAT: kadrlar kam. Blok sozlamasida Sub Stream uchun Frame Rate ni 10 yoki undan ko'p qiling.")
     while True:
         cfg["kalit"] = input("Kalit (botga /xamir_kalit deb yozing): ").strip()
         print("Botga ulanmoqda (1 daqiqagacha)...")
