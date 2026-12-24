@@ -299,34 +299,43 @@ def run():
         time.sleep(10)
 
 
+def take_picture(cfg, picture):
+    """Kameradan bitta rasm oladi; (xato, tasvir haqida ma'lumot) qaytaradi."""
+    try:
+        res = subprocess.run(
+            ffmpeg_input(camera_url(cfg), "info") + ["-frames:v", "1", "-y", str(picture)],
+            capture_output=True, timeout=40, creationflags=NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return "javob kelmadi", ""
+    info = res.stderr.decode("utf-8", "replace").replace(quote(cfg["parol"], safe=""), "***")
+    return (info.strip()[-300:] if res.returncode else ""), info
+
+
 def setup(site_number):
     print("Kamera va botga ulanishni sozlaymiz.\n")
+    cfg = {"sex": site_number, "oqim": 2, "login": "", "parol": ""}
+    picture = HERE / "kamera.jpg"
     while True:
-        cfg = {
-            "ip": input("Hikvision blokining IP manzili (masalan 192.168.1.64): ").strip(),
-            "login": input("Login [admin]: ").strip() or "admin",
-            "parol": getpass.getpass("Parol (yozganda ko'rinmaydi): "),
-            "kamera": int(input("Kamera raqami [1]: ").strip() or 1),
-            "oqim": 2,
-        }
-        picture = HERE / "kamera.jpg"
+        cfg["ip"] = input("Kamera yoki Hikvision blokining IP manzili: ").strip()
+        cfg["kamera"] = int(input("Kamera raqami [1]: ").strip() or 1)
+        if not cfg["login"]:
+            cfg["login"] = input("Login [admin]: ").strip() or "admin"
+            cfg["parol"] = getpass.getpass("Parol (yozganda ko'rinmaydi): ")
         print("Kameraga ulanmoqda...")
-        try:
-            res = subprocess.run(
-                ffmpeg_input(camera_url(cfg), "info") + ["-frames:v", "1", "-y", str(picture)],
-                capture_output=True, timeout=40, creationflags=NO_WINDOW)
-            info = res.stderr.decode("utf-8", "replace")
-            error = info if res.returncode else ""
-        except subprocess.TimeoutExpired:
-            error = "javob kelmadi"
-        if not error:
+        error, info = take_picture(cfg, picture)
+        if error:
+            print("ULANMADI:", error, "\nQaytadan kiriting.\n")
+            cfg["login"] = ""
+            continue
+        video = re.search(r"Video:.*?(\d{3,4}x\d{3,4}).*?([\d.]+) fps", info)
+        print("Kamera ulandi.", f"Tasvir {video[1]}, {video[2]} kadr/s." if video else "")
+        if video and float(video[2]) < 8:
+            print("DIQQAT: kadrlar kam. Blok sozlamasida Sub Stream uchun Frame Rate ni 10 yoki undan ko'p qiling.")
+        if hasattr(os, "startfile"):
+            os.startfile(picture)
+        if input("Ochilgan rasmda shu sexning qorg'ichlari ko'rinyaptimi? (ha/yo'q): ").strip().lower().startswith("h"):
             break
-        print("ULANMADI:", error.replace(quote(cfg["parol"], safe=""), "***").strip()[-300:], "\nQaytadan kiriting.\n")
-    video = re.search(r"Video:.*?(\d{3,4}x\d{3,4}).*?([\d.]+) fps", info)
-    cfg["sex"] = site_number
-    print("Kamera ulandi.", f"Tasvir {video[1]}, {video[2]} kadr/s." if video else "")
-    if video and float(video[2]) < 8:
-        print("DIQQAT: kadrlar kam. Blok sozlamasida Sub Stream uchun Frame Rate ni 10 yoki undan ko'p qiling.")
+        print("Boshqa manzil yoki kamera raqamini kiriting.\n")
     while True:
         cfg["kalit"] = input("Kalit (botga /xamir_kalit deb yozing): ").strip()
         print("Botga ulanmoqda (1 daqiqagacha)...")
