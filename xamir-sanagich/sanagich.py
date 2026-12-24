@@ -2,7 +2,7 @@
 
   python sanagich.py --sozlash      kamera va botga ulanishni sozlash
   python sanagich.py                doimiy ishlash (kompyuter yonganda o'zi ishga tushadi)
-  python sanagich.py --fayl v.mp4   tayyor videoda sinash
+  python sanagich.py --sex 2 --fayl v.mp4   tayyor videoda sinash
 
 Qorg'ichning ikkita joyi ham tinmay o'zgarib tursa, u "aylanyapti" hisoblanadi.
 Jami aylanish MIN_RUN ga yetganda bitta xamir sanaladi; qisqa yoqishlar yetmaydi.
@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -35,13 +36,33 @@ UZ_TZ = timezone(timedelta(hours=5))
 
 FPS = 5
 SIZE = 480
-# Ikkala qorg'ich ko'rinadigan qism: x, y, eni, bo'yi (kadrga nisbatan ulush)
-CROP = (1720 / 2560, 760 / 1440, 480 / 2560, 480 / 1440)
-# 480x480 qism ichidagi joylar: x0, y0, x1, y1, eng kam o'rtacha o'zgarish
-MIXERS = {
-    1: ("oldingi", [(45, 200, 130, 290, 0.8), (60, 300, 130, 430, 0.5)]),
-    2: ("orqadagi", [(200, 25, 265, 75, 0.8), (178, 70, 215, 135, 0.5)]),
+# Har bir sex uchun: ikkala qorg'ich ko'rinadigan qism (x, y, eni, bo'yi - kadrga nisbatan
+# ulush) va shu qism 480x480 qilinganda kuzatiladigan joylar (x0, y0, x1, y1, eng kam o'zgarish)
+SITES = {
+    1: {
+        "crop": (1720 / 2560, 760 / 1440, 480 / 2560, 480 / 1440),
+        "areas": {
+            1: [(45, 200, 130, 290, 0.8), (60, 300, 130, 430, 0.5)],
+            2: [(200, 25, 265, 75, 0.8), (178, 70, 215, 135, 0.5)],
+        },
+    },
+    2: {
+        "crop": (1680 / 1920, 430 / 1080, 240 / 1920, 340 / 1080),
+        "areas": {
+            1: [(120, 240, 290, 330, 2.0), (130, 346, 300, 395, 0.3)],
+            2: [(210, 125, 262, 155, 1.0), (170, 85, 280, 120, 0.6)],
+        },
+    },
+    3: {
+        "crop": (1040 / 1920, 530 / 1080, 400 / 1920, 400 / 1080),
+        "areas": {
+            1: [(36, 354, 103, 422, 2.0), (72, 404, 136, 428, 2.0)],
+            2: [(180, 144, 228, 188, 2.0), (254, 166, 295, 192, 2.0)],
+        },
+    },
 }
+MIXERS = {1: "oldingi", 2: "orqadagi"}
+WINDOW = 10            # oxirgi shuncha soniyaning 80 foizida harakat bo'lsa, "aylanyapti"
 MIN_RUN = 10 * 60      # shuncha soniya aylansa, bitta xamir
 PAUSE_AFTER = 60       # sanalgandan keyin shuncha to'xtasa, xamir tugagan
 MAX_GAP = 10 * 60      # tasvir bundan uzoq uzilsa, hisob noldan boshlanadi
@@ -98,6 +119,21 @@ def is_running(frames, areas):
     return True
 
 
+class Detector:
+    """Qisqa harakatlarni (ishchi qo'li, yurib o'tish) aylanishdan ajratadi."""
+
+    def __init__(self, areas):
+        self.areas = areas
+        self.recent = {m: deque(maxlen=WINDOW) for m in areas}
+
+    def second(self, frames):
+        result = {}
+        for m, areas in self.areas.items():
+            self.recent[m].append(is_running(frames, areas))
+            result[m] = sum(self.recent[m]) >= 0.8 * WINDOW
+        return result
+
+
 def ffmpeg_input(source, level="error"):
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-v", level, "-nostdin"]
     if source.startswith("rtsp://"):
@@ -105,9 +141,9 @@ def ffmpeg_input(source, level="error"):
     return cmd + ["-i", source]
 
 
-def seconds(source, secret=""):
+def seconds(source, crop, secret=""):
     """Har soniya uchun kadrlar to'plami; tasvir uzilsa yoki qotsa tugaydi."""
-    x, y, w, h = CROP
+    x, y, w, h = crop
     vf = (f"fps={FPS},crop=iw*{w:.6f}:ih*{h:.6f}:iw*{x:.6f}:ih*{y:.6f},"
           f"scale={SIZE}:{SIZE},format=gray")
     proc = subprocess.Popen(
@@ -237,21 +273,23 @@ def run():
         HERE / "sanagich.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", handlers=[handler])
     cfg = json.loads(CONFIG.read_text("utf-8"))
+    site = SITES[cfg["sex"]]
     store, wake = Store(), threading.Event()
     threading.Thread(target=sender, args=(store, cfg["kalit"], wake), daemon=True).start()
     log.info("Sanagich ishga tushdi")
     while True:
         saved = time.monotonic()
         first = True
-        for frames in seconds(camera_url(cfg), quote(cfg["parol"], safe="")):
+        detector = Detector(site["areas"])
+        for frames in seconds(camera_url(cfg), site["crop"], quote(cfg["parol"], safe="")):
             now = now_uz()
             if first:
                 log.info("Kameraga ulandi")
                 store.connected(now)
                 first = False
-            counted = store.second(now, {m: is_running(frames, a) for m, (_, a) in MIXERS.items()})
+            counted = store.second(now, detector.second(frames))
             for m in counted:
-                log.info("XAMIR: %s qorg'ich", MIXERS[m][0])
+                log.info("XAMIR: %s qorg'ich", MIXERS[m])
                 wake.set()
             if counted or time.monotonic() - saved > 30:
                 store.save()
@@ -261,7 +299,7 @@ def run():
         time.sleep(10)
 
 
-def setup():
+def setup(site_number):
     print("Kamera va botga ulanishni sozlaymiz.\n")
     while True:
         cfg = {
@@ -285,6 +323,7 @@ def setup():
             break
         print("ULANMADI:", error.replace(quote(cfg["parol"], safe=""), "***").strip()[-300:], "\nQaytadan kiriting.\n")
     video = re.search(r"Video:.*?(\d{3,4}x\d{3,4}).*?([\d.]+) fps", info)
+    cfg["sex"] = site_number
     print("Kamera ulandi.", f"Tasvir {video[1]}, {video[2]} kadr/s." if video else "")
     if video and float(video[2]) < 8:
         print("DIQQAT: kadrlar kam. Blok sozlamasida Sub Stream uchun Frame Rate ni 10 yoki undan ko'p qiling.")
@@ -300,17 +339,17 @@ def setup():
     print("Bot ulandi. Sozlama saqlandi.")
 
 
-def check_file(path):
+def check_file(path, site):
+    detector = Detector(site["areas"])
     counters = {m: MixerCounter() for m in MIXERS}
     totals, active, n = dict.fromkeys(MIXERS, 0), dict.fromkeys(MIXERS, 0), 0
-    for n, frames in enumerate(seconds(path), 1):
-        for m, (_, areas) in MIXERS.items():
-            running = is_running(frames, areas)
+    for n, frames in enumerate(seconds(path, site["crop"]), 1):
+        for m, running in detector.second(frames).items():
             active[m] += running
             totals[m] += counters[m].second(running)
     if not n:
         sys.exit("Video ochilmadi")
-    for m, (name, _) in MIXERS.items():
+    for m, name in MIXERS.items():
         print(f"{name}: {active[m]}/{n} soniya aylandi, {totals[m]} xamir")
 
 
@@ -318,11 +357,12 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--sozlash", action="store_true")
     ap.add_argument("--fayl")
+    ap.add_argument("--sex", type=int, choices=SITES, default=1)
     args = ap.parse_args()
     if args.fayl:
         logging.basicConfig(level=logging.INFO)
-        check_file(args.fayl)
+        check_file(args.fayl, SITES[args.sex])
     elif args.sozlash:
-        setup()
+        setup(args.sex)
     else:
         run()
