@@ -614,7 +614,13 @@ def get_worker_summary(id_code, w=None, all_reports=None, period_end=None):
             isinstance(r, dict)
             and r.get("worker_id_code") == id_code
             and not r.get("is_archived", False)
-            and (period_end is None or str(r.get("date", ""))[:10] <= period_end.isoformat())
+            # Oy yopilmaguncha avans va jarima doim eski davrdan ayiriladi,
+            # oylik kunidan keyingi bonus esa yangi davrga o'tadi.
+            and (
+                period_end is None
+                or r.get("type", "avans") != "bonus"
+                or str(r.get("date", ""))[:10] <= period_end.isoformat()
+            )
         ):
             transactions.append(
                 (
@@ -641,6 +647,28 @@ def get_worker_summary(id_code, w=None, all_reports=None, period_end=None):
 
     current_balance = (carryover_balance + earned_salary_cur + total_bonus) - (total_taken + total_penalty)
 
+    late = None
+    if period_end is None:
+        old_end = payout_period_end(branch, start_date_str, today_date)
+        if old_end < today_date:
+            # Oylik kechikdi: eski davr yopilmaguncha turadi, yonida yangi davr hisoblanadi
+            old = get_worker_summary(id_code, w=w, all_reports=all_reports, period_end=old_end)
+            new_earned = earned_salary_cur - old["earned_salary_cur"]
+            late = {
+                "old_start": old["start_date"],
+                "old_end": old["period_end"],
+                "old_days": old["worked_days_cur"],
+                "old_earned": old["earned_salary_cur"],
+                "old_percent": old["percent_cur"],
+                "old_balance": old["current_balance"],
+                "new_start": (old_end + timedelta(days=1)).strftime("%Y-%m-%d"),
+                "new_days": worked_days_cur - old["worked_days_cur"],
+                "new_earned": new_earned,
+                "new_percent": round(new_earned / base_salary * 100, 1) if base_salary > 0 else 0,
+                "new_bonus": total_bonus - old["total_bonus"],
+                "new_balance": current_balance - old["current_balance"],
+            }
+
     return {
         "code": id_code,
         "name": name,
@@ -661,8 +689,27 @@ def get_worker_summary(id_code, w=None, all_reports=None, period_end=None):
         "total_penalty": total_penalty,
         "total_bonus": total_bonus,
         "current_balance": current_balance,
+        "late": late,
         "transactions": transactions,
     }
+
+
+def format_late_periods(late, indent=""):
+    """Oylik kechikkanda ikkala davrni alohida ko'rsatadi (kechikmagan bo'lsa bo'sh matn)."""
+    if not late:
+        return ""
+
+    def bar(percent):
+        filled = max(0, min(10, int(percent // 10)))
+        return "🟦" * filled + "⬜" * (10 - filled)
+
+    bonus = f", bonus {late['new_bonus']:,}" if late["new_bonus"] else ""
+    return (
+        f"{indent}⏰ **Eski davr yopilmagan** ({late['old_start']} — {late['old_end']}, {late['old_days']} kun)\n"
+        f"{indent}{bar(late['old_percent'])} {late['old_percent']}% | Qoldiq: **{late['old_balance']:,} so'm**\n"
+        f"{indent}🆕 **Yangi davr** ({late['new_start']} dan, {late['new_days']} kun{bonus})\n"
+        f"{indent}{bar(late['new_percent'])} {late['new_percent']}% | Yig'ildi: **{late['new_balance']:,} so'm**\n"
+    )
 
 
 def get_branch_summaries(branch, for_payout=False):
@@ -1019,6 +1066,7 @@ async def api_worker_me(request):
                 "total_taken": s["total_taken"],
                 "total_penalty": s["total_penalty"],
                 "current_balance": s["current_balance"],
+                "late": s["late"],
                 "transactions": [
                     {"amount": t[0], "type": t[1], "note": t[2], "date": t[3]}
                     for t in s["transactions"]
@@ -1981,7 +2029,8 @@ def format_worker_db_message(db_data):
         f"• Shu davrda olgan avanslari: **{s['total_taken']:,} so'm**\n"
         f"• Shu davrda jarimalari: **{s['total_penalty']:,} so'm**\n"
         f"• Shu davrda olgan bonuslari: **{s['total_bonus']:,} so'm**\n"
-        f"• 👉 **Hozirgi sof qoldiq:** **{s['current_balance']:,} so'm**\n\n"
+        f"• 👉 **Hozirgi sof qoldiq:** **{s['current_balance']:,} so'm**\n"
+        f"{format_late_periods(s['late'])}\n"
     )
 
     msg += "🧾 **Shu davrdagi amaliyotlar (sana bo'yicha):**\n"
@@ -2306,6 +2355,7 @@ async def check_worker_stats(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"💸 **Olingan pullar (avans):** {data['total_taken']:,} so'm\n"
         f"⚠️ **Jarimalar:** {data['total_penalty']:,} so'm\n"
         f"━━━━━━━━━━━━━━\n"
+        f"{format_late_periods(data['late'])}"
         f"**{status}**\n\n"
         f"📜 **Yopilmagan avans, jarima va bonuslar:**\n"
     )
@@ -3387,7 +3437,8 @@ async def list_workers(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{status_icon} **{md(s['name'])}**{paid_tag} {tg_badge} | ID: `{s['code']}`\n"
             f"   Boshlagan: `{s['start_date']}` | Ishladi: {s['worked_days_cur']} kun (Pauza: {s['paused_days_cur']} kun)\n"
             f"   Stavka: {s['base_salary']:,} | Yig'ildi ({s['percent_cur']}%): {s['earned_salary_cur']:,}{carry_txt}\n"
-            f"   Olgan: {s['total_taken']:,}{pen_txt} | 👉 {holat} so'm\n\n"
+            f"   Olgan: {s['total_taken']:,}{pen_txt} | 👉 {holat} so'm\n"
+            f"{format_late_periods(s['late'], '   ')}\n"
         )
 
     await reply_long(update.message, msg, parse_mode="Markdown", reply_markup=get_admin_menu(branch))
