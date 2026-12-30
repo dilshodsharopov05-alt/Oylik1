@@ -66,8 +66,15 @@ BRANCH_LABELS = {
 BRANCH_PAYDAY = {"labzak": 5, "qoraqamish": 1}
 
 FIREBASE_URL = "https://ishchilar-oyligi-default-rtdb.asia-southeast1.firebasedatabase.app"
-WEBAPP_URL = "https://dilshodsharopov05-alt.github.io/Oylik-bot/"
-WORKER_WEBAPP_URL = "https://dilshodsharopov05-alt.github.io/Oylik-bot/worker.html"
+# Panel sahifalarini botning o'zi beradi (GitHub Pages navbatiga bog'liq bo'lmaslik uchun).
+# Manba baribir Oylik-bot repozitoriysining main branchi: u yerga push qilinsa, panel yangilanadi.
+PUBLIC_URL = "https://oylik1.onrender.com"
+WEBAPP_URL = f"{PUBLIC_URL}/panel"
+WORKER_WEBAPP_URL = f"{PUBLIC_URL}/hisobim"
+PAGES_SOURCE_URL = "https://raw.githubusercontent.com/dilshodsharopov05-alt/Oylik-bot/main/"
+PAGES_FALLBACK_URL = "https://dilshodsharopov05-alt.github.io/Oylik-bot/"
+PAGES_CACHE_TTL = 120
+_pages_cache = {}  # fayl nomi -> (olingan vaqt, matn)
 
 UZ_TZ = timezone(timedelta(hours=5))
 
@@ -3587,6 +3594,39 @@ def build_application():
 
 
 # --- UPTIMEROBOT UCHUN AIOHTTP VEB-SERVER VA TELEGRAM POLLING ---
+def load_page(filename):
+    """Sahifani GitHub'dan oladi va xotirada saqlaydi. GitHub javob bermasa, oxirgi nusxa ishlaydi."""
+    cached = _pages_cache.get(filename)
+    if cached and time.time() - cached[0] < PAGES_CACHE_TTL:
+        return cached[1]
+    try:
+        resp = requests.get(PAGES_SOURCE_URL + filename, timeout=10)
+        resp.raise_for_status()
+        html = resp.content.decode("utf-8")
+        if "</html>" not in html:
+            raise ValueError("sahifa to'liq kelmadi")
+        _pages_cache[filename] = (time.time(), html)
+        return html
+    except Exception as e:
+        logging.warning(f"Panel sahifasi olinmadi ({filename}): {e}")
+        return cached[1] if cached else None
+
+
+async def serve_page(filename):
+    html = await asyncio.to_thread(load_page, filename)
+    if html is None:
+        raise web.HTTPFound(PAGES_FALLBACK_URL + filename)
+    return web.Response(text=html, content_type="text/html", headers={"Cache-Control": "no-cache"})
+
+
+async def admin_page(request):
+    return await serve_page("index.html")
+
+
+async def worker_page(request):
+    return await serve_page("worker.html")
+
+
 async def health_check(request):
     return web.Response(text="Ishchilar Nazorati Boti (Himoyalangan API) 24/7 online!", status=200)
 
@@ -3599,6 +3639,8 @@ async def run_bot_and_server():
     web_app["bot"] = bot_app.bot
     web_app.router.add_get("/", health_check)
     web_app.router.add_get("/health", health_check)
+    web_app.router.add_get("/panel", admin_page)
+    web_app.router.add_get("/hisobim", worker_page)
     web_app.router.add_route("OPTIONS", "/api/state", api_options)
     web_app.router.add_route("OPTIONS", "/api/action", api_options)
     web_app.router.add_get("/api/state", api_get_state)
