@@ -62,9 +62,6 @@ BRANCH_LABELS = {
     "qoraqamish": "Qoraqamish",
 }
 
-# Har bir filialning oylik tarqatish sanasi
-BRANCH_PAYDAY = {"labzak": 5, "qoraqamish": 1}
-
 FIREBASE_URL = "https://ishchilar-oyligi-default-rtdb.asia-southeast1.firebasedatabase.app"
 WEBAPP_URL = "https://dilshodsharopov05-alt.github.io/Oylik-bot/"
 WORKER_WEBAPP_URL = "https://dilshodsharopov05-alt.github.io/Oylik-bot/worker.html"
@@ -509,7 +506,7 @@ def salary_for_day(day, base_salary, salary_changes):
     return rate
 
 
-def calculate_continuous_earnings(start_date_str, pauses, base_salary, today_date, salary_changes=None, payday=1):
+def calculate_continuous_earnings(start_date_str, pauses, base_salary, today_date, salary_changes=None):
     if start_date_str:
         try:
             start_date = datetime.strptime(start_date_str, "%Y-%m-%d").date()
@@ -546,45 +543,14 @@ def calculate_continuous_earnings(start_date_str, pauses, base_salary, today_dat
             paused_days += 1
         else:
             worked_days += 1
-            earned_exact += salary_for_day(cur, base_salary, salary_changes) / pay_period_days(cur, payday)
+            days_in_that_month = calendar.monthrange(cur.year, cur.month)[1]
+            earned_exact += salary_for_day(cur, base_salary, salary_changes) / days_in_that_month
         cur += timedelta(days=1)
 
     return worked_days, paused_days, round(earned_exact)
 
 
-def pay_period_days(day, payday):
-    """Shu kun kiradigan oylik davri (oylik kunining ertasidan keyingi oylik kunigacha) necha kun.
-    Bu davr boshlangan oyning kunlar soniga teng, shuning uchun to'liq davr aynan stavkani beradi."""
-    start_month = day if day.day > payday else day.replace(day=1) - timedelta(days=1)
-    return calendar.monthrange(start_month.year, start_month.month)[1]
-
-
-def payout_period_end(branch, start_date_str, today_date):
-    """Hozir oylik berilsa, davr qaysi kun bilan yopilishini qaytaradi (o'sha kun ham kiradi).
-    Oylik kechiksa ham davr oylik kunida yopiladi. Oylik kuni hali kelmagan bo'lsa, bugun yopiladi."""
-    payday = BRANCH_PAYDAY.get(branch, 1)
-    if today_date.day >= payday:
-        last_payday = today_date.replace(day=payday)
-    else:
-        last_payday = (today_date.replace(day=1) - timedelta(days=1)).replace(day=payday)
-    try:
-        start_date = datetime.strptime(start_date_str, "%Y-%m-%d").date()
-    except (TypeError, ValueError):
-        start_date = today_date.replace(day=1)
-    return last_payday if start_date <= last_payday else today_date
-
-
-def get_payout_summary(id_code, w=None, all_reports=None):
-    """Oylik berish uchun hisob: faqat yopiladigan davrning kunlari va amaliyotlari."""
-    if w is None:
-        w = fb_get(f"workers/{id_code}") if id_code else None
-    if not w or not isinstance(w, dict):
-        return None
-    end = payout_period_end(w.get("branch") or "labzak", w.get("start_date"), now_uz().date())
-    return get_worker_summary(id_code, w=w, all_reports=all_reports, period_end=end)
-
-
-def get_worker_summary(id_code, w=None, all_reports=None, period_end=None):
+def get_worker_summary(id_code, w=None, all_reports=None):
     """w va all_reports oldindan berilsa, Firebase'ga qayta so'rov yuborilmaydi
     (ro'yxatlarda har bir xodim uchun butun bazani qayta yuklash sekinlashtirardi)."""
     if not id_code:
@@ -614,13 +580,6 @@ def get_worker_summary(id_code, w=None, all_reports=None, period_end=None):
             isinstance(r, dict)
             and r.get("worker_id_code") == id_code
             and not r.get("is_archived", False)
-            # Oy yopilmaguncha avans va jarima doim eski davrdan ayiriladi,
-            # oylik kunidan keyingi bonus esa yangi davrga o'tadi.
-            and (
-                period_end is None
-                or r.get("type", "avans") != "bonus"
-                or str(r.get("date", ""))[:10] <= period_end.isoformat()
-            )
         ):
             transactions.append(
                 (
@@ -634,10 +593,10 @@ def get_worker_summary(id_code, w=None, all_reports=None, period_end=None):
     transactions.sort(key=lambda x: x[3], reverse=True)
 
     now = now_uz()
-    today_date = period_end or now.date()
+    today_date = now.date()
 
     worked_days_cur, paused_days_cur, earned_salary_cur = calculate_continuous_earnings(
-        start_date_str, pauses, base_salary, today_date, salary_changes, BRANCH_PAYDAY.get(branch, 1)
+        start_date_str, pauses, base_salary, today_date, salary_changes
     )
     percent_cur = round((earned_salary_cur / base_salary) * 100, 1) if base_salary > 0 else 0
 
@@ -647,28 +606,6 @@ def get_worker_summary(id_code, w=None, all_reports=None, period_end=None):
 
     current_balance = (carryover_balance + earned_salary_cur + total_bonus) - (total_taken + total_penalty)
 
-    late = None
-    if period_end is None:
-        old_end = payout_period_end(branch, start_date_str, today_date)
-        if old_end < today_date:
-            # Oylik kechikdi: eski davr yopilmaguncha turadi, yonida yangi davr hisoblanadi
-            old = get_worker_summary(id_code, w=w, all_reports=all_reports, period_end=old_end)
-            new_earned = earned_salary_cur - old["earned_salary_cur"]
-            late = {
-                "old_start": old["start_date"],
-                "old_end": old["period_end"],
-                "old_days": old["worked_days_cur"],
-                "old_earned": old["earned_salary_cur"],
-                "old_percent": old["percent_cur"],
-                "old_balance": old["current_balance"],
-                "new_start": (old_end + timedelta(days=1)).strftime("%Y-%m-%d"),
-                "new_days": worked_days_cur - old["worked_days_cur"],
-                "new_earned": new_earned,
-                "new_percent": round(new_earned / base_salary * 100, 1) if base_salary > 0 else 0,
-                "new_bonus": total_bonus - old["total_bonus"],
-                "new_balance": current_balance - old["current_balance"],
-            }
-
     return {
         "code": id_code,
         "name": name,
@@ -676,7 +613,6 @@ def get_worker_summary(id_code, w=None, all_reports=None, period_end=None):
         "base_salary": base_salary,
         "carryover_balance": carryover_balance,
         "start_date": start_date_str or today_date.strftime("%Y-%m-%d"),
-        "period_end": today_date.strftime("%Y-%m-%d"),
         "is_paused": is_paused,
         "is_paid_current": is_paid_current,
         "last_paid_amount": last_paid_amount,
@@ -689,40 +625,19 @@ def get_worker_summary(id_code, w=None, all_reports=None, period_end=None):
         "total_penalty": total_penalty,
         "total_bonus": total_bonus,
         "current_balance": current_balance,
-        "late": late,
         "transactions": transactions,
     }
 
 
-def format_late_periods(late, indent=""):
-    """Oylik kechikkanda ikkala davrni alohida ko'rsatadi (kechikmagan bo'lsa bo'sh matn)."""
-    if not late:
-        return ""
-
-    def bar(percent):
-        filled = max(0, min(10, int(percent // 10)))
-        return "🟦" * filled + "⬜" * (10 - filled)
-
-    bonus = f", bonus {late['new_bonus']:,}" if late["new_bonus"] else ""
-    return (
-        f"{indent}⏰ **Eski davr yopilmagan** ({late['old_start']} — {late['old_end']}, {late['old_days']} kun)\n"
-        f"{indent}{bar(late['old_percent'])} {late['old_percent']}% | Qoldiq: **{late['old_balance']:,} so'm**\n"
-        f"{indent}🆕 **Yangi davr** ({late['new_start']} dan, {late['new_days']} kun{bonus})\n"
-        f"{indent}{bar(late['new_percent'])} {late['new_percent']}% | Yig'ildi: **{late['new_balance']:,} so'm**\n"
-    )
-
-
-def get_branch_summaries(branch, for_payout=False):
-    """Filialdagi barcha xodimlar hisobini bitta workers + bitta reports so'rovi bilan qaytaradi.
-    for_payout=True bo'lsa, faqat hozir yopiladigan davr hisoblanadi."""
-    summarize = get_payout_summary if for_payout else get_worker_summary
+def get_branch_summaries(branch):
+    """Filialdagi barcha xodimlar hisobini bitta workers + bitta reports so'rovi bilan qaytaradi."""
     workers = fb_get("workers") or {}
     all_reports = fb_get("reports") or {}
     result = []
     for code, w in workers.items():
         if not isinstance(w, dict) or (w.get("branch") or "labzak") != branch:
             continue
-        s = summarize(code, w=w, all_reports=all_reports)
+        s = get_worker_summary(code, w=w, all_reports=all_reports)
         if s:
             result.append(s)
     return result
@@ -774,24 +689,8 @@ def get_worker_full_database(id_code):
     }
 
 
-def pauses_after(pauses, next_start_str, is_paused):
-    """Yangi davrga tegishli pauzalar: davrdan oldin tugaganlari tashlanadi, qolgani kesiladi."""
-    kept = [
-        {**p, "paused_at": max(p["paused_at"], next_start_str)}
-        for p in _as_list(pauses)
-        if isinstance(p, dict) and p.get("paused_at")
-        and (not p.get("resumed_at") or p["resumed_at"] > next_start_str)
-    ]
-    if not is_paused:
-        return [p for p in kept if p.get("resumed_at")]
-    if not any(not p.get("resumed_at") for p in kept):
-        kept.append({"paused_at": next_start_str, "resumed_at": None})
-    return kept
-
-
 def archive_worker_salary(id_code, paid_now, pay_full=False):
-    w = fb_get(f"workers/{id_code}")
-    summary = get_payout_summary(id_code, w=w)
+    summary = get_worker_summary(id_code)
     if not summary:
         return None
     if summary["is_paid_current"]:
@@ -805,14 +704,13 @@ def archive_worker_salary(id_code, paid_now, pay_full=False):
     next_carryover = summary["current_balance"] - paid_now
     now = now_uz()
     period = f"{now.year}-{now.month:02d}"
-    # Davrning oxirgi kuni yopilgan hisobga kirdi, shuning uchun yangi davr undan keyingi
-    # kundan boshlanadi (aks holda o'sha kun ikki marta hisoblanardi).
-    end_str = summary["period_end"]
-    next_start_str = (datetime.strptime(end_str, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
-    next_start_str = max(next_start_str, summary["start_date"])
+    today_str = now.strftime("%Y-%m-%d")
+    # Bugungi kun yopilgan davrga kirdi, shuning uchun yangi davr ertadan boshlanadi
+    # (avval bugungi kun ikki marta — eski va yangi davrda — hisoblanardi).
+    next_start_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
     now_str = now.strftime("%Y-%m-%d %H:%M")
 
-    note_text = f"Oylik ({summary['worked_days_cur']} kun ishladi — {summary['start_date']} dan {end_str} gacha)"
+    note_text = f"Oylik ({summary['worked_days_cur']} kun ishladi — {summary['start_date']} dan {today_str} gacha)"
     if next_carryover > 0:
         note_text += f" | Jamg'armaga o'tdi: +{next_carryover:,}"
     elif next_carryover < 0:
@@ -830,7 +728,7 @@ def archive_worker_salary(id_code, paid_now, pay_full=False):
             "paused_days": summary["paused_days_cur"],
             "earned_salary": summary["earned_salary_cur"],
             "period_start": summary["start_date"],
-            "period_end": end_str,
+            "period_end": today_str,
             "total_bonus": summary["total_bonus"],
             "total_taken": summary["total_taken"],
             "total_penalty": summary["total_penalty"],
@@ -845,7 +743,7 @@ def archive_worker_salary(id_code, paid_now, pay_full=False):
     for _, _, _, _, r_key in summary["transactions"]:
         fb_patch(f"reports/{r_key}", {"is_archived": True})
 
-    new_pauses = pauses_after(w.get("pauses"), next_start_str, summary["is_paused"])
+    new_pauses = [{"paused_at": next_start_str, "resumed_at": None}] if summary["is_paused"] else []
 
     fb_patch(
         f"workers/{id_code}",
@@ -858,7 +756,7 @@ def archive_worker_salary(id_code, paid_now, pay_full=False):
         },
     )
 
-    return summary["name"], paid_now, next_carryover, summary["tg_user_id"], summary["worked_days_cur"], next_start_str
+    return summary["name"], paid_now, next_carryover, summary["tg_user_id"], summary["worked_days_cur"]
 
 
 def reset_new_month_for_branch(branch):
@@ -1066,7 +964,6 @@ async def api_worker_me(request):
                 "total_taken": s["total_taken"],
                 "total_penalty": s["total_penalty"],
                 "current_balance": s["current_balance"],
-                "late": s["late"],
                 "transactions": [
                     {"amount": t[0], "type": t[1], "note": t[2], "date": t[3]}
                     for t in s["transactions"]
@@ -1245,7 +1142,7 @@ async def _api_action_inner(request, body):
             return web.json_response({"ok": False, "error": "Bu xodimga oylik allaqachon berilgan"}, status=409, headers=CORS_HEADERS)
         if not res:
             return web.json_response({"ok": False, "error": "Xodim topilmadi"}, status=404, headers=CORS_HEADERS)
-        name, paid, next_carryover, tg_id, w_days, next_start = res
+        name, paid, next_carryover, tg_id, w_days = res
         if next_carryover > 0:
             extra_msg = f"📦 **Jamg'armaga (keyingi oyga) o'tkazildi:** +{next_carryover:,} so'm"
         elif next_carryover < 0:
@@ -1256,7 +1153,7 @@ async def _api_action_inner(request, body):
             bot,
             tg_id,
             f"🎉 **Oylik hisob-kitobi yopildi!**\n"
-            f"🔄 Yangi davr {next_start} dan hisoblanadi (Yopildi: {w_days} kun)\n"
+            f"🔄 Ishlangan kunlar 0 dan boshlandi (Yopildi: {w_days} kun)\n"
             f"💵 Qo'lingizga berilgan summa: **{paid:,} so'm**\n"
             f"{extra_msg}",
         )
@@ -1412,22 +1309,19 @@ async def dough_show_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def monthly_reminder_loop(bot_app):
     # Yuborilgan oy Firebase'da saqlanadi: Render qayta ishga tushsa ham eslatma
     # ikki marta ketmaydi, server 09:00 da uxlab qolgan bo'lsa ham kun davomida yuboriladi.
-    # Har bir filial o'z oylik kunida: Qoraqamish 1-sana, Labzak 5-sana.
-    last_sent = {}
+    last_sent_month = None
     while True:
         try:
             now = now_uz()
             ym = f"{now.year}-{now.month:02d}"
-            for br, payday in BRANCH_PAYDAY.items():
-                if now.day != payday or now.hour < 9 or last_sent.get(br) == ym:
-                    continue
-                # 1-sana uchun eski belgi nomi saqlanadi, yangilanishdan keyin takror ketmasin
-                key = "meta/last_monthly_reminder" + ("" if payday == 1 else f"_{br}")
-                stored = fb_get(key)
-                last_sent[br] = ym
-                if stored != ym:
-                    fb_put(key, ym)
-                    await send_monthly_report(bot_app.bot, now, br)
+            if now.day == 1 and now.hour >= 9 and last_sent_month != ym:
+                stored = fb_get("meta/last_monthly_reminder")
+                if stored == ym:
+                    last_sent_month = ym
+                else:
+                    last_sent_month = ym
+                    fb_put("meta/last_monthly_reminder", ym)
+                    await send_monthly_report(bot_app.bot, now)
         except Exception as e:
             logging.error(f"Monthly reminder loop xatosi: {e}")
 
@@ -1497,7 +1391,7 @@ async def maybe_send_daily_backup(bot):
 
 def build_branch_month_report(branch, closed_period):
     """Oy yakuni uchun filial hisoboti: joriy holat, ochiq amaliyotlar va o'tgan oy to'lovlari."""
-    summaries = get_branch_summaries(branch, for_payout=True)
+    summaries = get_branch_summaries(branch)
     h_fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
     h_font = Font(bold=True, color="FFFFFF")
     total_fill = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
@@ -1573,25 +1467,26 @@ def build_branch_month_report(branch, closed_period):
     return bio, len(summaries), tot[5]
 
 
-async def send_monthly_report(bot, now, br):
+async def send_monthly_report(bot, now):
     today_str = now.strftime("%Y-%m-%d")
     prev_month_last_day = now.replace(day=1) - timedelta(days=1)
     closed_period = prev_month_last_day.strftime("%Y-%m")
     lines = [
         f"🔔 **OYLIK TARQATISH ESLATMASI (`{today_str}`)**",
-        f"Bugun oyning {now.day}-sanasi — {BRANCH_LABELS[br]} filialida oylik kuni!\n",
+        "Bugun oyning 1-sanasi! Ikkala filial bo'yicha joriy hisob-kitob:\n",
     ]
-    summaries = get_branch_summaries(br, for_payout=True)
-    br_sum = 0
-    lines.append(f"🏢 **{BRANCH_LABELS[br]} ({len(summaries)} kishi):**")
-    for s in summaries:
-        bal = s["current_balance"]
-        if bal > 0:
-            br_sum += bal
-        lines.append(
-            f"  • {md(s['name'])}: {s['worked_days_cur']} kun ({s['period_end']} gacha) | Qoldiq: **{bal:,} so'm**"
-        )
-    lines.append(f"  👉 Jami beriladigan: **{br_sum:,} so'm**\n")
+    for br in ("labzak", "qoraqamish"):
+        summaries = get_branch_summaries(br)
+        br_sum = 0
+        lines.append(f"🏢 **{BRANCH_LABELS[br]} ({len(summaries)} kishi):**")
+        for s in summaries:
+            bal = s["current_balance"]
+            if bal > 0:
+                br_sum += bal
+            lines.append(
+                f"  • {md(s['name'])}: {s['worked_days_cur']} kun | Qoldiq: **{bal:,} so'm**"
+            )
+        lines.append(f"  👉 Jami beriladigan: **{br_sum:,} so'm**\n")
 
     msg_text = "\n".join(lines)
     for admin_id in MONTHLY_REPORT_RECIPIENTS:
@@ -1603,18 +1498,19 @@ async def send_monthly_report(bot, now, br):
                 chat_id=admin_id,
                 document=backup_bio,
                 filename=f"Oylik_Zaxira_{today_str}.xlsx",
-                caption="📊 Oylik kuni avtomatik Excel zaxira hisoboti (ikkala filial).",
+                caption="📊 Har oyning 1-sanasi avtomatik Excel zaxira hisoboti.",
             )
-            rep_bio, cnt, payable = build_branch_month_report(br, closed_period)
-            await bot.send_document(
-                chat_id=admin_id,
-                document=rep_bio,
-                filename=f"Oy_yakuni_{BRANCH_LABELS[br]}_{closed_period}.xlsx",
-                caption=(
-                    f"📑 {BRANCH_LABELS[br]} — {closed_period} oy yakuni hisoboti\n"
-                    f"Xodimlar: {cnt} | Hozir beriladigan jami: {payable:,} so'm"
-                ),
-            )
+            for br in ("labzak", "qoraqamish"):
+                rep_bio, cnt, payable = build_branch_month_report(br, closed_period)
+                await bot.send_document(
+                    chat_id=admin_id,
+                    document=rep_bio,
+                    filename=f"Oy_yakuni_{BRANCH_LABELS[br]}_{closed_period}.xlsx",
+                    caption=(
+                        f"📑 {BRANCH_LABELS[br]} — {closed_period} oy yakuni hisoboti\n"
+                        f"Xodimlar: {cnt} | Hozir beriladigan jami: {payable:,} so'm"
+                    ),
+                )
         except Exception as e:
             logging.error(f"Oylik eslatma yuborilmadi ({admin_id}): {e}")
 
@@ -2029,8 +1925,7 @@ def format_worker_db_message(db_data):
         f"• Shu davrda olgan avanslari: **{s['total_taken']:,} so'm**\n"
         f"• Shu davrda jarimalari: **{s['total_penalty']:,} so'm**\n"
         f"• Shu davrda olgan bonuslari: **{s['total_bonus']:,} so'm**\n"
-        f"• 👉 **Hozirgi sof qoldiq:** **{s['current_balance']:,} so'm**\n"
-        f"{format_late_periods(s['late'])}\n"
+        f"• 👉 **Hozirgi sof qoldiq:** **{s['current_balance']:,} so'm**\n\n"
     )
 
     msg += "🧾 **Shu davrdagi amaliyotlar (sana bo'yicha):**\n"
@@ -2355,7 +2250,6 @@ async def check_worker_stats(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"💸 **Olingan pullar (avans):** {data['total_taken']:,} so'm\n"
         f"⚠️ **Jarimalar:** {data['total_penalty']:,} so'm\n"
         f"━━━━━━━━━━━━━━\n"
-        f"{format_late_periods(data['late'])}"
         f"**{status}**\n\n"
         f"📜 **Yopilmagan avans, jarima va bonuslar:**\n"
     )
@@ -2860,7 +2754,7 @@ async def distribute_salary_menu(
     if user_id not in ALL_ADMIN_IDS:
         return ConversationHandler.END
     branch = get_user_branch(user_id, context)
-    summaries = get_branch_summaries(branch, for_payout=True)
+    summaries = get_branch_summaries(branch)
     if not summaries:
         await update.message.reply_text(
             f"{BRANCH_LABELS[branch]} filialida ishchilar yo'q.",
@@ -2890,13 +2784,11 @@ async def distribute_salary_menu(
         )
         return ConversationHandler.END
 
-    payday = BRANCH_PAYDAY.get(branch, 1)
-    period_line = f"📅 Davr har oyning **{payday}-sanasida** yopiladi\n"
-    if any(int(s["period_end"][8:]) != payday for s in unpaid):
-        period_line += "⚠️ Oylik kuni kelmagan xodimga hozir bersangiz, davri bugungi kun bilan yopiladi\n"
+    now = now_uz()
+    today_str = now.strftime("%Y-%m-%d")
     msg = (
         f"📊 **OYLIK TARQATISH ({BRANCH_LABELS[branch]})**\n"
-        f"{period_line}"
+        f"📅 **Oylik olgach kunlar 0 dan boshlanadi** (`{today_str}` gacha)\n"
         f"👥 Oylik olmaganlar: **{len(unpaid)}/{len(summaries)} kishi**\n\n"
     )
     total_payout = 0
@@ -2921,7 +2813,7 @@ async def distribute_salary_menu(
         )
         msg += (
             f"{idx}. 👤 **{md(s['name'])}** (`{s['code']}`)\n"
-            f"   Ishladi: {s['worked_days_cur']} kun ({s['start_date']} dan {s['period_end']} gacha) • Pauza: {s['paused_days_cur']} kun\n"
+            f"   Ishladi: {s['worked_days_cur']} kun ({s['start_date']} dan) • Pauza: {s['paused_days_cur']} kun\n"
             f"   Yig'ildi: {s['earned_salary_cur']:,} | Bonus: {s['total_bonus']:,} | Olgan: {s['total_taken']:,}{pen_str}{carry_str}\n"
             f"   👉 {holat}\n\n"
         )
@@ -2946,7 +2838,7 @@ async def distribute_salary_menu(
 
 
 def build_payout_workers_keyboard(branch):
-    summaries = get_branch_summaries(branch, for_payout=True)
+    summaries = get_branch_summaries(branch)
     unpaid = [s for s in summaries if not s["is_paid_current"]]
     buttons = []
     for idx, s in enumerate(unpaid, 1):
@@ -2957,7 +2849,7 @@ def build_payout_workers_keyboard(branch):
         if bal > 0:
             row.append(
                 InlineKeyboardButton(
-                    f"💵 {idx}. {name} — To'liq ({s['period_end'][5:]} gacha: {bal:,})",
+                    f"💵 {idx}. {name} — To'liq (shu kungacha: {bal:,})",
                     callback_data=f"pay_full_{code}",
                 )
             )
@@ -2975,7 +2867,7 @@ def build_payout_workers_keyboard(branch):
     return InlineKeyboardMarkup(buttons), len(unpaid), len(summaries), total_spent
 
 
-async def send_payout_notification(context, name, paid_now, next_carryover, tg_id, worked_days, next_start):
+async def send_payout_notification(context, name, paid_now, next_carryover, tg_id, worked_days):
     if next_carryover > 0:
         extra_msg = f"📦 **Jamg'armaga (keyingi oyga) o'tkazildi:** +{next_carryover:,} so'm"
     elif next_carryover < 0:
@@ -2987,7 +2879,7 @@ async def send_payout_notification(context, name, paid_now, next_carryover, tg_i
         context,
         tg_id,
         f"🎉 **Oylik hisob-kitobi yopildi!**\n"
-        f"🔄 Yangi davr {next_start} dan hisoblanadi (Yopildi: {worked_days} kun)\n"
+        f"🔄 Ishlangan kunlar 0 dan boshlandi (Yopildi: {worked_days} kun)\n"
         f"💵 Qo'lingizga berilgan summa: **{paid_now:,} so'm**\n"
         f"{extra_msg}",
     )
@@ -3048,12 +2940,12 @@ async def handle_payout_callbacks(
         elif not res:
             await query.answer("❌ Xodim topilmadi", show_alert=True)
         else:
-            name, paid, next_carry, tg_id, w_days, next_start = res
+            name, paid, next_carry, tg_id, w_days = res
             await query.answer(
                 f"✅ {name} oyligini oldi ({paid:,} so'm) va hisobi 0 dan boshlandi!",
                 show_alert=True,
             )
-            await send_payout_notification(context, name, paid, next_carry, tg_id, w_days, next_start)
+            await send_payout_notification(context, name, paid, next_carry, tg_id, w_days)
 
         kb, rem_cnt, tot_cnt, total_spent = build_payout_workers_keyboard(branch)
         if rem_cnt == 0:
@@ -3075,7 +2967,7 @@ async def handle_payout_callbacks(
 
     if data.startswith("pay_part_"):
         code = data.replace("pay_part_", "")
-        s = get_payout_summary(code)
+        s = get_worker_summary(code)
         if not s:
             await query.answer("❌ Xodim topilmadi", show_alert=True)
             return ConversationHandler.END
@@ -3086,9 +2978,9 @@ async def handle_payout_callbacks(
         context.user_data["partial_pay_code"] = code
         bal = s["current_balance"]
         bal_info = (
-            f"{s['period_end']} gacha sof balansi: **+{bal:,} so'm** ({s['worked_days_cur']} kun)"
+            f"Shu kungacha sof balansi: **+{bal:,} so'm** ({s['worked_days_cur']} kun)"
             if bal >= 0
-            else f"{s['period_end']} gacha qarzi: **-{abs(bal):,} so'm**"
+            else f"Shu kungacha qarzi: **-{abs(bal):,} so'm**"
         )
         await query.edit_message_text(
             f"💰 **Qisman berish / Jamg'arish**\n"
@@ -3129,8 +3021,8 @@ async def finish_partial_payout(update: Update, context: ContextTypes.DEFAULT_TY
         )
         return ConversationHandler.END
 
-    name, paid, next_carry, tg_id, w_days, next_start = res
-    await send_payout_notification(context, name, paid, next_carry, tg_id, w_days, next_start)
+    name, paid, next_carry, tg_id, w_days = res
+    await send_payout_notification(context, name, paid, next_carry, tg_id, w_days)
 
     if next_carry > 0:
         status_line = f"📦 Keyingi oyga jamg'arma o'tdi: **+{next_carry:,} so'm**"
@@ -3437,8 +3329,7 @@ async def list_workers(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{status_icon} **{md(s['name'])}**{paid_tag} {tg_badge} | ID: `{s['code']}`\n"
             f"   Boshlagan: `{s['start_date']}` | Ishladi: {s['worked_days_cur']} kun (Pauza: {s['paused_days_cur']} kun)\n"
             f"   Stavka: {s['base_salary']:,} | Yig'ildi ({s['percent_cur']}%): {s['earned_salary_cur']:,}{carry_txt}\n"
-            f"   Olgan: {s['total_taken']:,}{pen_txt} | 👉 {holat} so'm\n"
-            f"{format_late_periods(s['late'], '   ')}\n"
+            f"   Olgan: {s['total_taken']:,}{pen_txt} | 👉 {holat} so'm\n\n"
         )
 
     await reply_long(update.message, msg, parse_mode="Markdown", reply_markup=get_admin_menu(branch))
